@@ -19,9 +19,11 @@ OpenCode stores one selected model per session and has no built-in fallback list
 - Use `experimental.model.resolve` (same-provider model override per request) to supply the session's current free model.
 - Use the `retry` hook to make rotate-trigger failures retryable, advance to the next untried free model in the same provider group, and stop when all candidates are tried.
 - Reset tried state on success/interrupt/input; reset session state on model selection/archive.
+- Add Free Scout: periodic/on-demand catalog refresh in the same plugin (one source of rotation state), per-model cooldown/health, healthy-first selection with fallback to all untried models, and status/refresh tools.
 
 ## Consequences
 
 - Rotation happens within the same step/turn up to OpenCode's retry limit, with no prompt replay or tool duplication.
 - Because `experimental.model.resolve` is experimental, a future OpenCode release may require adaptation; the plugin is pinned/tested against 2.6.7.
 - Free quotas remain provider-controlled; exhausting all free models ends with a normal failure.
+- Health is passive (observed rotate failures/success events) and in-memory; it does not make extra model calls or store per-session IDs in outputs.

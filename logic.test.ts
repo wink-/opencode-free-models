@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { createFreeRotator, discoverFreeModels, isRotateError, normalizeOptions } from "./logic.ts"
+import { createFreeRotator, discoverFreeModels, formatRefreshResult, formatStatus, isRotateError, normalizeOptions } from "./logic.ts"
 
 const freeModels = [
   { providerID: "opencode", id: "muse-ember-1.1-free", enabled: true, capabilities: { tools: true }, cost: [{ input: 0, output: 0 }] },
@@ -224,5 +224,188 @@ describe("isRotateError", () => {
     expect(isRotateError({ type: "provider.rate-limit" }, errors)).toBe(true)
     expect(isRotateError({ type: "provider.content-filter" }, errors)).toBe(false)
     expect(isRotateError(undefined, errors)).toBe(false)
+  })
+})
+
+
+describe("free-scout: options, cooldowns, refresh and status", () => {
+  test("normalizeOptions validates cooldownMs/refreshIntervalMs and records explicit models", () => {
+    const c = normalizeOptions({ cooldownMs: 5000, refreshIntervalMs: 0, models: ["opencode/a-free"] })
+    expect(c.cooldownMs).toBe(5000)
+    expect(c.refreshIntervalMs).toBe(0)
+    expect(c.explicitModels).toBe(true)
+    const auto = normalizeOptions({}, discoverFreeModels(freeModels as any))
+    expect(auto.cooldownMs).toBe(300000)
+    expect(auto.refreshIntervalMs).toBe(300000)
+    expect(auto.explicitModels).toBe(false)
+    expect(() => normalizeOptions({ cooldownMs: -1 })).toThrow(/cooldownMs/)
+    expect(() => normalizeOptions({ refreshIntervalMs: NaN })).toThrow(/refreshIntervalMs/)
+    expect(() => normalizeOptions({ refreshIntervalMs: "5" })).toThrow(/refreshIntervalMs/)
+  })
+
+  test("a failed model cools down, new sessions skip it, and it returns after cooldown", () => {
+    const f = makeCtx()
+    let clock = 1000
+    const rot = createFreeRotator(f.ctx, { cooldownMs: 1000, refreshIntervalMs: 0 }, discoverFreeModels(freeModels as any), { now: () => clock })
+    const ev1 = { sessionID: "ses_1", agent: "free", kind: "primary", model: { providerID: "opencode", id: "" } }
+    rot.resolveModel(ev1)
+    expect(ev1.model!.id).toBe("muse-ember-1.1-free")
+    const r1: any = { sessionID: "ses_1", agent: "free", model: { providerID: "opencode", id: "muse-ember-1.1-free" }, error: { type: "provider.quota" }, decision: { retry: false } }
+    rot.retry(r1)
+    expect(r1.decision.retry).toBe(true)
+    let status = rot.getStatus("ses_1")
+    expect(status.cooling).toBe(1)
+    expect(status.models.find((m) => m.id === "muse-ember-1.1-free")).toMatchObject({ cooling: true, failures: 1, consecutiveFailures: 1, lastError: "provider.quota" })
+    // New session starts at the next healthy model, skipping the cooling one.
+    const ev2 = { sessionID: "ses_2", agent: "free", kind: "primary", model: { providerID: "opencode", id: "" } }
+    rot.resolveModel(ev2)
+    expect(ev2.model!.id).toBe("flint-v1.1-free")
+    clock = 1500
+    status = rot.getStatus()
+    expect(status.cooling).toBe(1)
+    clock = 2001
+    status = rot.getStatus()
+    expect(status.cooling).toBe(0)
+    const ev3 = { sessionID: "ses_3", agent: "free", kind: "primary", model: { providerID: "opencode", id: "" } }
+    rot.resolveModel(ev3)
+    expect(ev3.model!.id).toBe("muse-ember-1.1-free")
+  })
+
+  test("retry prefers healthy untried models, but still falls back to cooled ones when all remaining are cooling", () => {
+    const f = makeCtx()
+    let clock = 100
+    const rot = createFreeRotator(f.ctx, { cooldownMs: 5000, refreshIntervalMs: 0 }, discoverFreeModels(freeModels as any), { now: () => clock })
+    const ev = { sessionID: "ses_1", agent: "free", kind: "primary", model: { providerID: "opencode", id: "" } }
+    rot.resolveModel(ev)
+    expect(ev.model!.id).toBe("muse-ember-1.1-free")
+    // Mark flint cooling externally by failing it in another session first.
+    const other = { sessionID: "ses_other", agent: "free", kind: "primary", model: { providerID: "opencode", id: "flint-v1.1-free" } }
+    rot.resolveModel(other)
+    expect(other.model!.id).toBe("flint-v1.1-free")
+    rot.retry({ sessionID: "ses_other", agent: "free", model: { providerID: "opencode", id: "flint-v1.1-free" }, error: { type: "provider.rate-limit" }, decision: { retry: false } })
+    // ses_1 fails muse: flint is cooling, so it jumps to hy4 (healthy).
+    const r: any = { sessionID: "ses_1", agent: "free", model: { providerID: "opencode", id: "muse-ember-1.1-free" }, error: { type: "provider.quota" }, decision: { retry: false } }
+    rot.retry(r)
+    expect(rot.getStatus("ses_1").rotation).toMatchObject({ currentId: "hy4-flash-free" })
+    // Now hy4 also fails: the only untried id is flint (cooling); fallback tries it rather than stopping early.
+    const r2: any = { sessionID: "ses_1", agent: "free", model: { providerID: "opencode", id: "hy4-flash-free" }, error: { type: "provider.quota" }, decision: { retry: false } }
+    rot.retry(r2)
+    expect(rot.getStatus("ses_1").rotation).toMatchObject({ currentId: "flint-v1.1-free", tried: 2 })
+    // flint fails too -> all three tried, exhausted; flint cooling from both failures.
+    const r3: any = { sessionID: "ses_1", agent: "free", model: { providerID: "opencode", id: "flint-v1.1-free" }, error: { type: "provider.quota" }, decision: { retry: true } }
+    rot.retry(r3)
+    expect(r3.decision).toEqual({ retry: false })
+    expect(rot.getStatus().models.find((m) => m.id === "flint-v1.1-free")?.failures).toBe(2)
+  })
+
+  test("success events clear tried state and count a success for the working model", async () => {
+    const f = makeCtx()
+    let clock = 1000
+    const rot = createFreeRotator(f.ctx, { cooldownMs: 5000, refreshIntervalMs: 0 }, discoverFreeModels(freeModels as any), { now: () => clock })
+    await rot.setup()
+    const r: any = { sessionID: "ses_1", agent: "free", model: { providerID: "opencode", id: "muse-ember-1.1-free" }, error: { type: "provider.quota" }, decision: { retry: false } }
+    rot.retry(r)
+    expect(rot.getStatus("ses_1").rotation).toMatchObject({ currentId: "flint-v1.1-free", tried: 1 })
+    f.push({ type: "session.execution.succeeded", data: { sessionID: "ses_1" } })
+    await new Promise((res) => setTimeout(res, 20))
+    const status = rot.getStatus("ses_1")
+    expect(status.rotation).toMatchObject({ currentId: "flint-v1.1-free", tried: 0 })
+    const flint = status.models.find((m) => m.id === "flint-v1.1-free")
+    expect(flint).toMatchObject({ successes: 1, consecutiveFailures: 0, cooling: false })
+    expect(flint?.lastSuccessAt).toBe(1000)
+    // A success on flint clears failures if flint had failed previously. (Muse remains cooling.)
+    expect(status.models.find((m) => m.id === "muse-ember-1.1-free")?.cooling).toBe(true)
+  })
+
+  test("refreshNow updates discovery, adjusts rotations, and reports additions/removals", async () => {
+    const f = makeCtx()
+    let catalog = [
+      { providerID: "opencode", id: "muse-ember-1.1-free", enabled: true, capabilities: { tools: true }, cost: [{ input: 0, output: 0 }] },
+      { providerID: "opencode", id: "flint-v1.1-free", enabled: true, capabilities: { tools: true }, cost: [{ input: 0, output: 0 }] },
+    ]
+    let clock = 500
+    const rot = createFreeRotator(f.ctx, { refreshIntervalMs: 0 }, discoverFreeModels(catalog as any), {
+      now: () => clock,
+      refreshCatalog: async () => discoverFreeModels(catalog as any),
+    })
+    const ev = { sessionID: "ses_1", agent: "free", kind: "primary", model: { providerID: "opencode", id: "" } }
+    rot.resolveModel(ev)
+    expect(ev.model!.id).toBe("muse-ember-1.1-free")
+    catalog = [
+      { providerID: "opencode", id: "deepseek-v4.1-flash-free", enabled: true, capabilities: { tools: true }, cost: [{ input: 0, output: 0 }] },
+      { providerID: "opencode", id: "flint-v1.1-free", enabled: true, capabilities: { tools: true }, cost: [{ input: 0, output: 0 }] },
+      { providerID: "opencode", id: "hy4-flash-free", enabled: true, capabilities: { tools: true }, cost: [{ input: 0, output: 0 }] },
+    ]
+    const res = await rot.refreshNow()
+    expect(res.ok).toBe(true)
+    expect(res.added.sort()).toEqual(["opencode/deepseek-v4.1-flash-free", "opencode/hy4-flash-free"])
+    expect(res.removed).toEqual(["opencode/muse-ember-1.1-free"])
+    expect(res.total).toBe(3)
+    expect(rot.getStatus().lastRefreshAt).toBe(500)
+    // The old session pointed at the removed model; it is moved to the first healthy remaining model.
+    expect(rot.getStatus("ses_1").rotation).toMatchObject({ currentId: "deepseek-v4.1-flash-free" })
+    const ev2 = { sessionID: "ses_2", agent: "free", kind: "primary", model: { providerID: "opencode", id: "" } }
+    rot.resolveModel(ev2)
+    expect(ev2.model!.id).toBe("deepseek-v4.1-flash-free")
+    // Refresh failure keeps the previous list and records only a reason code.
+    const rot2 = createFreeRotator(f.ctx, { refreshIntervalMs: 0, log: () => {} }, discoverFreeModels(catalog as any), { refreshCatalog: async () => { throw new Error("secret-ish message") } })
+    const failed = await rot2.refreshNow()
+    expect(failed).toMatchObject({ ok: false, reason: "catalog_error", total: 3 })
+    expect(rot2.getStatus().lastRefreshError).toBe("catalog_error")
+    expect(rot2.getStatus().total).toBe(3)
+  })
+
+  test("explicit models do not refresh from discovery and return a clear reason", async () => {
+    const f = makeCtx()
+    const rot = createFreeRotator(f.ctx, { models: ["opencode/a-free"], refreshIntervalMs: 0 }, [], { refreshCatalog: async () => [] })
+    const res = await rot.refreshNow()
+    expect(res).toMatchObject({ ok: false, reason: "explicit_models", total: 1, added: [], removed: [] })
+    expect(formatRefreshResult(res)).toContain("reason=explicit_models")
+  })
+
+  test("auto-refresh timer runs refresh, unrefs, and is cleared on dispose", async () => {
+    const f = makeCtx()
+    let scheduled: { fn: () => void; ms: number } | undefined
+    let cleared: any
+    let calls = 0
+    const catalog = [
+      { providerID: "opencode", id: "muse-ember-1.1-free", enabled: true, capabilities: { tools: true }, cost: [{ input: 0, output: 0 }] },
+    ]
+    const rot = createFreeRotator(f.ctx, { refreshIntervalMs: 50 }, discoverFreeModels(catalog as any), {
+      setInterval: ((fn: () => void, ms: number) => {
+        scheduled = { fn, ms }
+        return { unref() {} }
+      }) as any,
+      clearInterval: ((h: any) => { cleared = h }) as any,
+      refreshCatalog: async () => {
+        calls += 1
+        return discoverFreeModels([
+          ...catalog,
+          { providerID: "opencode", id: "flint-v1.1-free", enabled: true, capabilities: { tools: true }, cost: [{ input: 0, output: 0 }] },
+        ] as any)
+      },
+    })
+    const cleanup = await rot.setup()
+    expect(scheduled?.ms).toBe(50)
+    scheduled!.fn()
+    await new Promise((res) => setTimeout(res, 10))
+    expect(calls).toBe(1)
+    expect(rot.getStatus().total).toBe(2)
+    await cleanup()
+    expect(cleared).toBeDefined()
+  })
+
+  test("formatStatus is session-ID-free and shows cooling/rotation state", () => {
+    const f = makeCtx()
+    let clock = 1000
+    const rot = createFreeRotator(f.ctx, { cooldownMs: 1000, refreshIntervalMs: 0 }, discoverFreeModels(freeModels as any), { now: () => clock })
+    rot.retry({ sessionID: "ses_secret_1", agent: "free", model: { providerID: "opencode", id: "muse-ember-1.1-free" }, error: { type: "provider.quota" }, decision: { retry: false } })
+    const text = formatStatus(rot.getStatus("ses_secret_1"))
+    expect(text).toContain("models=4")
+    expect(text).toContain("cooling=1")
+    expect(text).toContain("status=cooling")
+    expect(text).toContain("lastError=provider.quota")
+    expect(text).toContain("rotation provider=opencode current=flint-v1.1-free tried=1")
+    expect(text).not.toContain("ses_secret_1")
   })
 })
