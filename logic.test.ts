@@ -418,6 +418,26 @@ describe("free-scout: options, cooldowns, refresh and status", () => {
     await cleanup()
     expect(f.disposals).toContain("agent")
   })
+  test("unload stops any later refresh from registering the agent or mutating models", async () => {
+    const f = makeCtx()
+    const rot = createFreeRotator(f.ctx, { refreshIntervalMs: 0, log: () => {} }, [], { refreshCatalog: async () => discoverFreeModels(freeModels as any) })
+    const cleanup = await rot.setup()
+    await cleanup()
+    const res = await rot.refreshNow()
+    expect(res).toMatchObject({ ok: false, reason: "disposed", total: 0, added: [], removed: [] })
+    expect(f.agents.free).toBeUndefined()
+    expect(f.disposals).toEqual(["experimental.model.resolve", "retry"])
+  })
+  test("with cooldownMs 0, tried models are not readmitted and rotation ends after all are tried", () => {
+    const f = makeCtx()
+    const rot = createFreeRotator(f.ctx, { models: ["opencode/a-free", "opencode/b-free"], cooldownMs: 0, refreshIntervalMs: 0, log: () => {} }, [], { now: () => 1000 })
+    const first = { sessionID: "ses_zero", agent: "free", model: { providerID: "opencode", id: "a-free" }, error: { type: "provider.timeout" }, decision: { retry: false } } as any
+    rot.retry(first)
+    expect(first.decision.retry).toBe(true)
+    const second = { sessionID: "ses_zero", agent: "free", model: { providerID: "opencode", id: "b-free" }, error: { type: "provider.timeout" }, decision: { retry: true } } as any
+    rot.retry(second)
+    expect(second.decision).toEqual({ retry: false })
+  })
   test("explicit models do not refresh from discovery and return a clear reason", async () => {
     const f = makeCtx()
     const rot = createFreeRotator(f.ctx, { models: ["opencode/a-free"], refreshIntervalMs: 0 }, [], { refreshCatalog: async () => [] })

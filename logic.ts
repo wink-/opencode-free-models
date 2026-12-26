@@ -430,10 +430,14 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
     // Readmit an already-tried model once its cooldown has expired; this keeps long turns with
     // spaced transient failures from giving up while healthy models exist.
     if (!nextHealthy) {
+      const t = now()
       for (let step = 1; step <= ids.length; step++) {
         const candidate = ids[(startIndex + step) % ids.length]
         if (candidate === failedId || !st.tried.has(candidate)) continue
-        if (!isCooling(model.providerID, candidate)) {
+        const h = health.get(healthKey(model.providerID, candidate))
+        // Only a real cooldown that has expired readmits a tried model; with cooldownMs 0 all models
+        // stay tried and rotation still ends cleanly instead of ping-ponging.
+        if (h && h.cooldownUntil > 0 && t >= h.cooldownUntil) {
           nextHealthy = candidate
           break
         }
@@ -493,6 +497,9 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
 
   async function refreshNow(): Promise<RefreshResult> {
     const currentRefs = config.models.map(formatModel)
+    if (disposed) {
+      return { ok: false, reason: "disposed", total: config.models.length, added: [], removed: [], models: currentRefs, lastRefreshAt }
+    }
     if (config.explicitModels) {
       return { ok: false, reason: "explicit_models", total: config.models.length, added: [], removed: [], models: currentRefs, lastRefreshAt }
     }
@@ -501,6 +508,9 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
     }
     try {
       const models = await deps.refreshCatalog()
+      if (disposed) {
+        return { ok: false, reason: "disposed", total: config.models.length, added: [], removed: [], models: currentRefs, lastRefreshAt }
+      }
       if (!Array.isArray(models) || models.length === 0) {
         lastRefreshError = "empty_catalog"
         log("[free-models] catalog refresh failed reason=empty_catalog; keeping previous models")
@@ -555,7 +565,7 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
   let agentRegistered = false
 
   async function ensureAgent(): Promise<void> {
-    if (agentRegistered || !config.registerAgent || !ctx.agent) return
+    if (agentRegistered || disposed || !config.registerAgent || !ctx.agent) return
     const first = config.models[0]
     if (!first) return
     agentRegistered = true

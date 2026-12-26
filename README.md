@@ -60,7 +60,7 @@ Notes: `experimental.model.resolve` is an experimental OpenCode hook (2.6.7) and
 ## Development
 
 ```bash
-bun test          # 23 unit tests (mock hooks/contexts/catalog; no credentials, network or server)
+bun test          # 25 unit tests (mock hooks/contexts/catalog; no credentials, network or server)
 bash eval/evaluate.sh
 bash scripts/lab.sh   # tests + isolated OpenCode 2.6.7 load check when opencode is installed
 ```

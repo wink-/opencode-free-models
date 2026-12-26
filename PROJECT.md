@@ -40,7 +40,7 @@ Let an agent run entirely on no-input-price OpenCode models while automatically 
 
 ## Evaluation plan
 
-- Objective checks: `bash scripts/test.sh` (`bun test`, 23 tests), `bash eval/evaluate.sh` (tests + OKF validation when the lab CLI is present).
+- Objective checks: `bash scripts/test.sh` (`bun test`, 25 tests), `bash eval/evaluate.sh` (tests + OKF validation when the lab CLI is present).
 - Judgment rubric: `eval/criteria.md`.
 - Promotion target and deploy owner: `opencode-plugin`; install locally on a host's OpenCode config.
 
@@ -49,3 +49,4 @@ Let an agent run entirely on no-input-price OpenCode models while automatically 
 - 2026-12-26: Chartered and built; free model discovery, free agent registration, resolve/retry rotation, tests and docs; stage `lab`.
 - 2026-12-26: Added Free Scout upgrade: dynamic catalog refresh, per-model cooldown/health circuit breaker, `free_models_status` and `free_models_refresh` tools; 23 tests.
 - 2026-12-26: Independent review hardening, isolated 2.6.7 load evidence, and `lab eval` pass; stage `evaluated`.
+- 2026-12-26: Recheck follow-up: unload blocks later refreshes from registering the agent or changing models; tried models readmitted only after a real cooldown; 25 tests.

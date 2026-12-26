@@ -23,7 +23,7 @@ status: draft
 | Tools | `free_models_status` (health + rotation summary) and `free_models_refresh` | `index.ts`, `logic.ts` |
 | Hooks | `experimental.model.resolve` supplies current free model; `retry` advances on rotate errors and requests retry | `logic.ts` |
 | Reset listener | Clears tried set on success/interrupt/input; resets state on model selection/archive | `logic.ts`, `index.ts` |
-| Tests | 23 unit tests with mock hooks/contexts/catalog/timers | `logic.test.ts` |
+| Tests | 25 unit tests with mock hooks/contexts/catalog/timers | `logic.test.ts` |
 
 ## Hook flow
 
