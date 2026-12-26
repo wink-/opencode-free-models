@@ -355,6 +355,69 @@ describe("free-scout: options, cooldowns, refresh and status", () => {
     expect(rot2.getStatus().total).toBe(3)
   })
 
+  test("empty or non-array catalog refresh keeps the previous models and fails closed", async () => {
+    const f = makeCtx()
+    const initial = discoverFreeModels(freeModels as any)
+    const rot = createFreeRotator(f.ctx, { refreshIntervalMs: 0, log: () => {} }, initial, { refreshCatalog: async () => [] })
+    const res = await rot.refreshNow()
+    expect(res).toMatchObject({ ok: false, reason: "empty_catalog", total: 4, added: [], removed: [] })
+    expect(rot.getStatus()).toMatchObject({ total: 4, lastRefreshError: "empty_catalog" })
+    expect(rot.config.models.map((m) => m.id)).toEqual(initial.map((m) => m.id))
+    const ev = { sessionID: "ses_empty", agent: "free", kind: "primary", model: { providerID: "opencode", id: "paid-model" } }
+    rot.resolveModel(ev)
+    expect(ev.model).toEqual({ providerID: "opencode", id: "muse-ember-1.1-free" })
+    const rotNull = createFreeRotator(f.ctx, { refreshIntervalMs: 0, log: () => {} }, initial, { refreshCatalog: (async () => null) as any })
+    expect(await rotNull.refreshNow()).toMatchObject({ ok: false, reason: "empty_catalog", total: 4 })
+  })
+  test("a free agent request keeps its selected variant when the rotation stays on that model", async () => {
+    const f = makeCtx()
+    const rot = createFreeRotator(f.ctx, { refreshIntervalMs: 0 }, discoverFreeModels(freeModels as any))
+    const ev: any = { sessionID: "ses_v", agent: "free", kind: "primary", model: { providerID: "opencode", id: "muse-ember-1.1-free", variant: "high" } }
+    rot.resolveModel(ev)
+    expect(ev.model).toEqual({ providerID: "opencode", id: "muse-ember-1.1-free", variant: "high" })
+    rot.retry({ sessionID: "ses_v", agent: "free", model: { providerID: "opencode", id: "muse-ember-1.1-free", variant: "high" }, error: { type: "provider.quota" }, decision: { retry: false } })
+    const ev2: any = { sessionID: "ses_v", agent: "free", kind: "primary", model: { providerID: "opencode", id: "muse-ember-1.1-free", variant: "high" } }
+    rot.resolveModel(ev2)
+    expect(ev2.model).toEqual({ providerID: "opencode", id: "flint-v1.1-free" })
+    const ev3: any = { sessionID: "ses_v", agent: "free", kind: "primary", model: { providerID: "opencode", id: "flint-v1.1-free", variant: "high" } }
+    rot.resolveModel(ev3)
+    expect(ev3.model).toEqual({ providerID: "opencode", id: "flint-v1.1-free", variant: "high" })
+  })
+  test("a tried model is readmitted once its cooldown has expired", () => {
+    const f = makeCtx()
+    let clock = 0
+    const rot = createFreeRotator(f.ctx, { models: ["opencode/a-free", "opencode/b-free"], cooldownMs: 1000, refreshIntervalMs: 0, log: () => {} }, [], { now: () => clock })
+    const first = { sessionID: "ses_long", agent: "free", model: { providerID: "opencode", id: "a-free" }, error: { type: "provider.timeout" }, decision: { retry: false } } as any
+    rot.retry(first)
+    expect(rot.getStatus("ses_long").rotation).toMatchObject({ currentId: "b-free", tried: 1 })
+    clock = 5000
+    const second = { sessionID: "ses_long", agent: "free", model: { providerID: "opencode", id: "b-free" }, error: { type: "provider.timeout" }, decision: { retry: false } } as any
+    rot.retry(second)
+    expect(second.decision).toEqual({ retry: true, delay: 100 })
+    expect(rot.getStatus("ses_long").rotation).toMatchObject({ currentId: "a-free" })
+    // While the earlier model is still cooling it is not readmitted.
+    clock = 1500
+    const rot2 = createFreeRotator(f.ctx, { models: ["opencode/a-free", "opencode/b-free"], cooldownMs: 10000, refreshIntervalMs: 0, log: () => {} }, [], { now: () => clock })
+    rot2.retry({ sessionID: "ses_cool", agent: "free", model: { providerID: "opencode", id: "a-free" }, error: { type: "provider.timeout" }, decision: {} } as any)
+    const again = { sessionID: "ses_cool", agent: "free", model: { providerID: "opencode", id: "b-free" }, error: { type: "provider.timeout" }, decision: { retry: true } } as any
+    rot2.retry(again)
+    expect(again.decision).toEqual({ retry: false })
+  })
+  test("a late catalog refresh registers the free agent when none was found at setup", async () => {
+    const f = makeCtx()
+    const catalog = [
+      { providerID: "opencode", id: "muse-ember-1.1-free", enabled: true, capabilities: { tools: true }, cost: [{ input: 0, output: 0 }] },
+    ]
+    const rot = createFreeRotator(f.ctx, { refreshIntervalMs: 0, log: () => {} }, [], { refreshCatalog: async () => discoverFreeModels(catalog as any) })
+    const cleanup = await rot.setup()
+    expect(f.agents.free).toBeUndefined()
+    const res = await rot.refreshNow()
+    expect(res.ok).toBe(true)
+    expect(f.agents.free).toBeTruthy()
+    expect(f.agents.free.model).toEqual({ providerID: "opencode", id: "muse-ember-1.1-free" })
+    await cleanup()
+    expect(f.disposals).toContain("agent")
+  })
   test("explicit models do not refresh from discovery and return a clear reason", async () => {
     const f = makeCtx()
     const rot = createFreeRotator(f.ctx, { models: ["opencode/a-free"], refreshIntervalMs: 0 }, [], { refreshCatalog: async () => [] })

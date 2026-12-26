@@ -23,7 +23,7 @@ Let an agent run entirely on no-input-price OpenCode models while automatically 
 
 - Discover enabled tool-capable `opencode`/`opencode-go` models with zero input cost.
 - Register a `free` agent (mode `all`, usable directly and as a subagent) without overwriting an existing definition.
-- Route free-agent requests to the current free model and, on rotate triggers, advance to the next untried model via the retry hook and `experimental.model.resolve`; reset state on success/new input; stop when all candidates are tried.
+- Route free-agent requests to the current free model (preserving a same-model variant) and, on rotate triggers, advance to the next untried healthy model via the retry hook and `experimental.model.resolve`, readmitting tried models after their cooldown; reset state on success/new input; stop when all candidates are tried or cooling.
 - Free Scout: live catalog refresh (timer + tool), passive failure health/cooldowns with healthy-first selection, and status/refresh tools; no credentials or prompts sent by the plugin.
 - Unit tests and docs.
 
@@ -32,7 +32,7 @@ Let an agent run entirely on no-input-price OpenCode models while automatically 
 - The plugin passes its Bun unit suite and loads in OpenCode 2.6.7 with the `free` agent registered.
 - A failing free model is followed by the next untried free model in the same provider group within the same step, stopping cleanly when exhausted; non-trigger errors, other agents and other providers are untouched.
 - Configuration fails closed on malformed input and explicit model lists work when auto-discovery is not wanted.
-- `free_models_status` reports health and cooldown state without session IDs; `free_models_refresh` updates models without a reload and preserves prior models on catalog failure.
+- `free_models_status` reports health and cooldown state without session IDs; `free_models_refresh` updates models without a reload and preserves prior models on catalog errors or empty results (`empty_catalog`).
 
 ## Non-goals
 
@@ -40,11 +40,11 @@ Let an agent run entirely on no-input-price OpenCode models while automatically 
 
 ## Evaluation plan
 
-- Objective checks: `bash scripts/test.sh` (`bun test`, 19 tests), `bash eval/evaluate.sh` (tests + OKF validation when the lab CLI is present).
+- Objective checks: `bash scripts/test.sh` (`bun test`, 23 tests), `bash eval/evaluate.sh` (tests + OKF validation when the lab CLI is present).
 - Judgment rubric: `eval/criteria.md`.
 - Promotion target and deploy owner: `opencode-plugin`; install locally on a host's OpenCode config.
 
 ## Stage history
 
 - 2026-12-26: Chartered and built; free model discovery, free agent registration, resolve/retry rotation, tests and docs; stage `lab`.
-- 2026-12-26: Added Free Scout upgrade: dynamic catalog refresh, per-model cooldown/health circuit breaker, `free_models_status` and `free_models_refresh` tools; 19 tests.
+- 2026-12-26: Added Free Scout upgrade: dynamic catalog refresh, per-model cooldown/health circuit breaker, `free_models_status` and `free_models_refresh` tools; 23 tests.

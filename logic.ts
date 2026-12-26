@@ -394,7 +394,10 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
     if (!sid || !model || typeof model.providerID !== "string") return
     const st = ensureState(sid, model.providerID, model.id)
     if (!st) return
-    event.model = { providerID: st.providerID, id: st.currentId }
+    const next: ModelRef = { providerID: st.providerID, id: st.currentId }
+    const variant = normVariant(model.variant)
+    if (variant && st.currentId === model.id) next.variant = variant
+    event.model = next
   }
 
   function retry(event: { sessionID?: string; agent?: string; model?: ModelRef; error?: unknown; attempt?: number; decision?: { retry?: boolean; delay?: number } }): void {
@@ -422,6 +425,18 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
       if (!nextHealthy && !isCooling(model.providerID, candidate)) {
         nextHealthy = candidate
         break
+      }
+    }
+    // Readmit an already-tried model once its cooldown has expired; this keeps long turns with
+    // spaced transient failures from giving up while healthy models exist.
+    if (!nextHealthy) {
+      for (let step = 1; step <= ids.length; step++) {
+        const candidate = ids[(startIndex + step) % ids.length]
+        if (candidate === failedId || !st.tried.has(candidate)) continue
+        if (!isCooling(model.providerID, candidate)) {
+          nextHealthy = candidate
+          break
+        }
       }
     }
     const next = nextHealthy ?? nextAny
@@ -486,7 +501,14 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
     }
     try {
       const models = await deps.refreshCatalog()
-      return applyCatalog(models)
+      if (!Array.isArray(models) || models.length === 0) {
+        lastRefreshError = "empty_catalog"
+        log("[free-models] catalog refresh failed reason=empty_catalog; keeping previous models")
+        return { ok: false, reason: "empty_catalog", total: config.models.length, added: [], removed: [], models: currentRefs, lastRefreshAt }
+      }
+      const result = applyCatalog(models)
+      await ensureAgent()
+      return result
     } catch {
       lastRefreshError = "catalog_error"
       log("[free-models] catalog refresh failed reason=catalog_error")
@@ -529,10 +551,15 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
     }
   }
 
-  async function setup(): Promise<() => Promise<void>> {
-    const registrations: RegistrationLike[] = []
+  const registrations: RegistrationLike[] = []
+  let agentRegistered = false
+
+  async function ensureAgent(): Promise<void> {
+    if (agentRegistered || !config.registerAgent || !ctx.agent) return
     const first = config.models[0]
-    if (config.registerAgent && ctx.agent && first) {
+    if (!first) return
+    agentRegistered = true
+    try {
       const reg = await ctx.agent.transform((editor) => {
         if (editor.get(config.agent)) return
         editor.update(config.agent, (agent) => {
@@ -543,8 +570,15 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
         })
       })
       registrations.push(reg)
+    } catch {
+      agentRegistered = false
+      log("[free-models] free agent registration failed")
     }
-    if (!first) log("[free-models] no free models available; hooks installed without targets")
+  }
+
+  async function setup(): Promise<() => Promise<void>> {
+    await ensureAgent()
+    if (!config.models[0]) log("[free-models] no free models available; hooks installed without targets")
     registrations.push(await ctx.session.hook("experimental.model.resolve", resolveModel as any))
     registrations.push(await ctx.session.hook("retry", retry as any))
     const controller = new AbortController()

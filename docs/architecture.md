@@ -19,23 +19,23 @@ status: draft
 | Options | Validates agent id, explicit model list, error triggers, retry delay, cooldown and refresh intervals | `logic.ts` |
 | Rotation state | Per-session `{providerID, currentId, tried}`; chooses next untried same-provider free model | `logic.ts` |
 | Health/circuit breaker | Per-model `{failures, successes, consecutiveFailures, cooldownUntil, lastError, timestamps}`; new sessions skip cooling models and retries prefer healthy candidates | `logic.ts` |
-| Catalog refresh | Timer or tool re-reads chat catalog; deduplicates, updates provider groups and stale rotations; failure keeps prior list and records `catalog_error` | `logic.ts`, `index.ts` |
+| Catalog refresh | Timer or tool re-reads chat catalog; deduplicates, updates provider groups and stale rotations; failures (`catalog_error`, `empty_catalog`) keep the prior list; registers the free agent if models appear after an empty setup | `logic.ts`, `index.ts` |
 | Tools | `free_models_status` (health + rotation summary) and `free_models_refresh` | `index.ts`, `logic.ts` |
 | Hooks | `experimental.model.resolve` supplies current free model; `retry` advances on rotate errors and requests retry | `logic.ts` |
 | Reset listener | Clears tried set on success/interrupt/input; resets state on model selection/archive | `logic.ts`, `index.ts` |
-| Tests | 19 unit tests with mock hooks/contexts/catalog/timers | `logic.test.ts` |
+| Tests | 23 unit tests with mock hooks/contexts/catalog/timers | `logic.test.ts` |
 
 ## Hook flow
 
 1. `setup` loads the chat catalog, builds ordered provider groups (`opencode/...`, optionally `opencode-go/...`), registers the `free` agent (first model, mode `all`) if absent, and registers `experimental.model.resolve` and `retry`.
-2. `experimental.model.resolve` for the configured free agent and provider returns the session's current free model id (same provider); other agents/providers pass through unchanged.
-3. On a provider failure whose type is in the rotate set, `retry` marks the failed model tried, chooses the next untried free id in the same provider group, stores it as current and sets `decision = { retry: true, delay: retryDelayMs }`. When none remain it sets `decision = { retry: false }`.
+2. `experimental.model.resolve` for the configured free agent and provider returns the session's current free model id (same provider), carrying the selected variant only when the id is unchanged; other agents/providers pass through unchanged.
+3. On a provider failure whose type is in the rotate set, `retry` marks the failed model tried, chooses the next untried healthy free id in the same provider group, then readmits a tried model whose cooldown has expired, stores it as current and sets `decision = { retry: true, delay: retryDelayMs }`. When none remain it sets `decision = { retry: false }`.
 4. OpenCode retries the step; `experimental.model.resolve` supplies the new model. Success keeps that model, clears tried on the next success/input event, and marks the model successful.
-5. Free Scout refreshes discovery periodically (`refreshIntervalMs`) or via `free_models_refresh`; added/removed models update groups without reload and stale rotations are repaired.
+5. Free Scout refreshes discovery periodically (`refreshIntervalMs`) or via `free_models_refresh`; added/removed models update groups without reload and stale rotations are repaired. Empty/malformed results fail as `empty_catalog` and leave the previous list intact.
 
 ## Boundaries
 
 - Rotation is same-provider only (`experimental.model.resolve` can only change models within the selected provider).
 - OpenCode's hard retry attempt limit bounds same-turn rotation; the free list has varied from 8 to 9 models during catalog changes.
-- Cooldowns are in-memory only (lost on reload); catalog refresh never deletes/installs models and failures preserve the previous list.
+- Cooldowns are in-memory only (lost on reload); catalog refresh never deletes/installs models and failures (including an empty catalog) preserve the previous non-empty list.
 - No prompts are sent, no credentials or network I/O are handled, and logs contain only agent/model ids and reason codes.

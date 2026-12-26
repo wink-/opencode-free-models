@@ -17,9 +17,9 @@ OpenCode stores one selected model per session and has no built-in fallback list
 - Discover free models dynamically from the chat catalog (zero input price, enabled, tools-capable, `opencode`/`opencode-go`).
 - Register a `free` agent with mode `all` (primary and subagent) without overwriting an existing definition.
 - Use `experimental.model.resolve` (same-provider model override per request) to supply the session's current free model.
-- Use the `retry` hook to make rotate-trigger failures retryable, advance to the next untried free model in the same provider group, and stop when all candidates are tried.
-- Reset tried state on success/interrupt/input; reset session state on model selection/archive.
-- Add Free Scout: periodic/on-demand catalog refresh in the same plugin (one source of rotation state), per-model cooldown/health, healthy-first selection with fallback to all untried models, and status/refresh tools.
+- Use the `retry` hook to make rotate-trigger failures retryable, advance to the next untried healthy free model in the same provider group, readmit tried models whose cooldown has expired, and stop when none remain.
+- Reset tried state on success/interrupt/input; reset session state on model selection/archive; preserve the selected variant while the model id is unchanged.
+- Add Free Scout: periodic/on-demand catalog refresh in the same plugin (one source of rotation state), per-model cooldown/health, healthy-first selection with fallback to all untried models, fail-closed handling of empty catalogs, and status/refresh tools.
 
 ## Consequences
 

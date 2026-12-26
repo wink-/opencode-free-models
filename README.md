@@ -10,10 +10,11 @@ Tested against OpenCode 2.6.7 V2 plugin contracts. Includes **Free Scout**: peri
 
 - Registers a **`free`** agent (primary picker and subagent-capable) whose model is the first available free model (an existing `free` agent definition is left untouched).
 - On each request for a `free`-agent session, routes the model to the session's current free model (same provider group).
-- When a request fails with a rotate trigger, the `retry` hook advances to the next untried free model in the same provider group, sets a short retry delay, and OpenCode retries the same step; `experimental.model.resolve` supplies the new model. Each free model is tried at most once per turn; after all are tried, retrying stops and the turn fails normally.
-- Resets the tried set on success, interruption, or new input; keeps the last working model as the starting choice. Model changes in the UI reset rotation state.
+- When a request fails with a rotate trigger, the `retry` hook advances to the next untried healthy free model in the same provider group, sets a short retry delay, and OpenCode retries the same step; `experimental.model.resolve` supplies the new model. If no untried healthy model remains, a previously tried model whose cooldown has expired is readmitted; otherwise retrying stops and the turn fails normally.
+- Resets the tried set on success, interruption, or new input. The working model stays the session's current model until a later failure; new sessions start from the selected free model when it is healthy, otherwise the first healthy free model in the provider group. Model changes in the UI reset rotation state.
+- A selected model variant (for example `#high`) is preserved when the routed model is the same id; variants are not carried across to a different model id.
 - **Free Scout health:** a failed model enters a cooldown (`cooldownMs`, default 5 minutes); new sessions and rotations prefer healthy models, falling back to cached models only when all remaining untried models are cooling. A success event clears consecutive failures and cooldown.
-- **Catalog refresh:** unless `models` is explicit, the plugin re-reads `ctx.model.list({types:["chat"]})` every `refreshIntervalMs` (default 5 minutes; 0 disables) and on `free_models_refresh`; added/removed models update rotation groups and logs contain only counts/reason codes.
+- **Catalog refresh:** unless `models` is explicit, the plugin re-reads `ctx.model.list({types:["chat"]})` every `refreshIntervalMs` (default 5 minutes; 0 disables) and on `free_models_refresh`; added/removed models update rotation groups and logs contain only counts/reason codes. An empty or malformed catalog result fails closed as `reason=empty_catalog`, keeps the previous model list, and shows `lastRefreshError=empty_catalog` in status. If no free models were found at setup, a later successful refresh registers the `free` agent.
 - **Tools:** `free_models_status` (models, cooldowns, failures/successes, current session rotation without echoing session IDs) and `free_models_refresh` (refresh now and report added/removed model refs).
 
 ## Rotate triggers (default)
@@ -50,17 +51,18 @@ Request/policy errors (`provider.invalid-request`, `provider.content-filter`) an
 
 ## Install and verify
 
-1. Copy `index.ts` and `logic.ts` into a plugin directory, e.g. `~/.config/opencode/plugins/free-models/`.
+1. Copy `index.ts` and `logic.ts` into `~/.config/opencode/oracle-plugins/free-models/` (outside auto-discovery, so the config entry does not load the same id twice).
 2. Add the plugin entry to global `opencode.json(c)` and reload. Confirm `GET /api/agent?location[directory]=<dir>` lists `free` with a free model, and `GET /api/plugin?location[directory]=<dir>` lists `opencode.free-models` active.
 3. Start a session with agent `free` and watch the server log for `[free-models] rotating agent=free <from> -> <to> reason=...` or `[free-models] exhausted ...`.
 
-Notes: `experimental.model.resolve` is an experimental OpenCode hook (2.6.7) and may change; model rotation is limited to models in the same provider group and by OpenCode's retry attempt limit. Free model availability/limits are set by the provider, not this plugin. Catalog refresh updates rotation without a plugin reload; the `free` agent model shown in the picker stays at the model present at setup. Tool outputs and logs omit session IDs and secrets.
+Notes: `experimental.model.resolve` is an experimental OpenCode hook (2.6.7) and may change; model rotation is limited to models in the same provider group and by OpenCode's retry attempt limit. Free model availability/limits are set by the provider, not this plugin. Catalog refresh updates rotation without a plugin reload; an already-registered `free` agent's picker model stays at the first free model found at setup (a late refresh only registers the agent when none existed). Tool outputs and logs omit session IDs and secrets.
 
 ## Development
 
 ```bash
-bun test          # 19 unit tests (mock hooks/contexts/catalog; no credentials, network or server)
+bun test          # 23 unit tests (mock hooks/contexts/catalog; no credentials, network or server)
 bash eval/evaluate.sh
+bash scripts/lab.sh   # tests + isolated OpenCode 2.6.7 load check when opencode is installed
 ```
 
 Source: `index.ts` (Plugin.define entry, tools), `logic.ts` (discovery, options, agent registration, resolve/retry hooks, health/cooldowns, catalog refresh, status), `logic.test.ts`.
