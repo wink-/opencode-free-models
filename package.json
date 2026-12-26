@@ -1,0 +1,11 @@
+{
+  "name": "opencode-free-models",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode V2 plugin and free agent: rotates across free OpenCode models until one works",
+  "exports": { ".": "./index.ts" },
+  "scripts": {
+    "test": "bun test"
+  }
+}

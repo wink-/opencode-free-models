@@ -1,0 +1,27 @@
+---
+type: Decision
+title: "Free-agent rotation via resolve and retry hooks"
+description: "Why free models rotate in-turn through experimental.model.resolve plus retry hooks instead of only switching after terminal failure."
+tags: [decision, hooks, free-models]
+status: draft
+---
+
+# Decision: rotate free models in-turn with resolve + retry hooks
+
+## Context
+
+OpenCode stores one selected model per session and has no built-in fallback list. Free models are all on the OpenCode provider(s), and swapping the session model only helps the next turn unless a retry happens. Users want a "free" agent that keeps trying free models until one works.
+
+## Decision
+
+- Discover free models dynamically from the chat catalog (zero input price, enabled, tools-capable, `opencode`/`opencode-go`).
+- Register a `free` primary agent without overwriting an existing definition.
+- Use `experimental.model.resolve` (same-provider model override per request) to supply the session's current free model.
+- Use the `retry` hook to make rotate-trigger failures retryable, advance to the next untried free model in the same provider group, and stop when all candidates are tried.
+- Reset tried state on success/interrupt/input; reset session state on model selection/archive.
+
+## Consequences
+
+- Rotation happens within the same step/turn up to OpenCode's retry limit, with no prompt replay or tool duplication.
+- Because `experimental.model.resolve` is experimental, a future OpenCode release may require adaptation; the plugin is pinned/tested against 2.6.7.
+- Free quotas remain provider-controlled; exhausting all free models ends with a normal failure.
