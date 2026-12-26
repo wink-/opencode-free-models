@@ -8,7 +8,7 @@ Tested against OpenCode 2.6.7 V2 plugin contracts.
 
 ## What it does
 
-- Registers a primary **`free`** agent whose model is the first available free model (an existing `free` agent definition is left untouched).
+- Registers a **`free`** agent (primary picker and subagent-capable) whose model is the first available free model (an existing `free` agent definition is left untouched).
 - On each request for a `free`-agent session, routes the model to the session's current free model (same provider group).
 - When a request fails with a rotate trigger, the `retry` hook advances to the next untried free model in the same provider group, sets a short retry delay, and OpenCode retries the same step; `experimental.model.resolve` supplies the new model. Each free model is tried at most once per turn; after all are tried, retrying stops and the turn fails normally.
 - Resets the tried set on success, interruption, or new input; keeps the last working model as the starting choice. Model changes in the UI reset rotation state.

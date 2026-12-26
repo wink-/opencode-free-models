@@ -101,7 +101,7 @@ describe("rotator hooks and agent", () => {
     expect(rot.config.byProvider.get("opencode")?.length).toBe(3)
     const cleanup = await rot.setup()
     expect(f.agents.free).toBeTruthy()
-    expect(f.agents.free.mode).toBe("primary")
+    expect(f.agents.free.mode).toBe("all")
     expect(f.agents.free.model).toEqual({ providerID: "opencode", id: "muse-ember-1.1-free" })
     expect(f.agents.free.description).toContain("rotates across free OpenCode models")
     expect(typeof f.hooks["experimental.model.resolve"]).toBe("function")

@@ -282,7 +282,7 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
         editor.update(config.agent, (agent) => {
           agent.name = "Free"
           agent.description = "Free-model agent: rotates across free OpenCode models until one works"
-          agent.mode = "primary"
+          agent.mode = "all"
           agent.model = { providerID: first.providerID, id: first.id }
         })
       })

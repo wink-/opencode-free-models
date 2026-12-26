@@ -22,7 +22,7 @@ Let an agent run entirely on no-input-price OpenCode models while automatically 
 ## Scope
 
 - Discover enabled tool-capable `opencode`/`opencode-go` models with zero input cost.
-- Register a primary `free` agent without overwriting an existing definition.
+- Register a `free` agent (mode `all`, usable directly and as a subagent) without overwriting an existing definition.
 - Route free-agent requests to the current free model and, on rotate triggers, advance to the next untried model via the retry hook and `experimental.model.resolve`; reset state on success/new input; stop when all candidates are tried.
 - Unit tests and docs; no credentials, network calls or prompts sent by the plugin.
 

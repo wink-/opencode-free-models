@@ -8,7 +8,7 @@ status: draft
 
 # Overview
 
-`opencode-free-models` is an OpenCode V2 **server plugin** (`Plugin.define({ id: "opencode.free-models" })`). At setup it discovers free models (`opencode`/`opencode-go`, enabled, tools-capable, zero input cost), registers a primary `free` agent, and installs two session hooks plus an event listener for state resets.
+`opencode-free-models` is an OpenCode V2 **server plugin** (`Plugin.define({ id: "opencode.free-models" })`). At setup it discovers free models (`opencode`/`opencode-go`, enabled, tools-capable, zero input cost), registers a `free` agent (mode `all`: primary picker and subagent-capable), and installs two session hooks plus an event listener for state resets.
 
 ## Components
 
@@ -24,7 +24,7 @@ status: draft
 
 ## Hook flow
 
-1. `setup` loads the chat catalog, builds ordered provider groups (`opencode/...`, optionally `opencode-go/...`), registers the `free` agent (first model, primary mode) if absent, and registers `experimental.model.resolve` and `retry`.
+1. `setup` loads the chat catalog, builds ordered provider groups (`opencode/...`, optionally `opencode-go/...`), registers the `free` agent (first model, mode `all`) if absent, and registers `experimental.model.resolve` and `retry`.
 2. `experimental.model.resolve` for the configured free agent and provider returns the session's current free model id (same provider); other agents/providers pass through unchanged.
 3. On a provider failure whose type is in the rotate set, `retry` marks the failed model tried, chooses the next untried free id in the same provider group, stores it as current and sets `decision = { retry: true, delay: retryDelayMs }`. When none remain it sets `decision = { retry: false }`.
 4. OpenCode retries the step; `experimental.model.resolve` supplies the new model. Success keeps that model and clears tried on the next success/input event.

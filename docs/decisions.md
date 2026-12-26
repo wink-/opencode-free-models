@@ -15,7 +15,7 @@ OpenCode stores one selected model per session and has no built-in fallback list
 ## Decision
 
 - Discover free models dynamically from the chat catalog (zero input price, enabled, tools-capable, `opencode`/`opencode-go`).
-- Register a `free` primary agent without overwriting an existing definition.
+- Register a `free` agent with mode `all` (primary and subagent) without overwriting an existing definition.
 - Use `experimental.model.resolve` (same-provider model override per request) to supply the session's current free model.
 - Use the `retry` hook to make rotate-trigger failures retryable, advance to the next untried free model in the same provider group, and stop when all candidates are tried.
 - Reset tried state on success/interrupt/input; reset session state on model selection/archive.
