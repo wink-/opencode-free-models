@@ -1,0 +1,26 @@
+project: opencode-free-models
+command: bash eval/evaluate.sh
+time_utc: 2026-12-26T15:28:33Z
+exit_code: 0
+---- output ----
+bun test v1.4.5 (a7733435c)
+
+logic.test.ts:
+[free-models] rotating agent=free muse-ember-1.1-free -> flint-v1.1-free reason=provider.quota
+[free-models] rotating agent=free x-free -> y-free reason=provider.quota
+[free-models] rotating agent=free muse-ember-1.1-free -> flint-v1.1-free reason=provider.quota
+[free-models] rotating agent=free flint-v1.1-free -> hy4-flash-free reason=provider.rate-limit
+[free-models] rotating agent=free muse-ember-1.1-free -> hy4-flash-free reason=provider.quota
+[free-models] rotating agent=free hy4-flash-free -> flint-v1.1-free reason=provider.quota
+[free-models] exhausted agent=free tried=3 reason=provider.quota
+[free-models] rotating agent=free muse-ember-1.1-free -> flint-v1.1-free reason=provider.quota
+[free-models] catalog refreshed total=3 added=2 removed=1
+[free-models] catalog refreshed total=2 added=1 removed=0
+[free-models] rotating agent=free muse-ember-1.1-free -> flint-v1.1-free reason=provider.quota
+
+ 19 pass
+ 0 fail
+ 108 expect() calls
+Ran 19 tests across 1 file. [121.00ms]
+okf_check: 4 markdown file(s), 2 concept(s), 0 error(s), 0 warning(s)
+PASS: objective evaluation

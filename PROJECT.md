@@ -4,11 +4,11 @@ title: "opencode-free-models"
 description: "OpenCode V2 plugin and free agent: rotates across free OpenCode models until one works, with live catalog refresh and health-aware circuit breaking"
 tags: [project, opencode, plugin, free-models]
 x-lab-owner: "Oracle"
-x-lab-stage: lab
+x-lab-stage: evaluated
 x-lab-target: "opencode-plugin"
 x-lab-victory: "An OpenCode V2 server plugin that registers a free agent and, on provider failures, retries the same step across the available free models in order until one succeeds or all are tried, with unit tests and isolated-server load verification"
 x-lab-created: "2026-12-26T04:13:17Z"
-x-lab-updated: "2026-12-26T15:00:00Z"
+x-lab-updated: "2026-12-26T15:28:33Z"
 ---
 
 # opencode-free-models
