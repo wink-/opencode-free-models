@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Functional evaluation entry point. Exit 0 only when every objective check passes.
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 fail=0
 if [[ -f scripts/test.sh ]]; then
   if ! bash scripts/test.sh; then echo "FAIL: scripts/test.sh" >&2; fail=1; fi

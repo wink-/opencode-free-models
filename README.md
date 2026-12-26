@@ -10,7 +10,7 @@ Tested against OpenCode 2.6.7 V2 plugin contracts. Includes **Free Scout**: peri
 
 - Registers a **`free`** agent (primary picker and subagent-capable) whose model is the first available free model (an existing `free` agent definition is left untouched).
 - On each request for a `free`-agent session, routes the model to the session's current free model (same provider group).
-- When a request fails with a rotate trigger, the `retry` hook advances to the next untried healthy free model in the same provider group, sets a short retry delay, and OpenCode retries the same step; `experimental.model.resolve` supplies the new model. If no untried healthy model remains, a previously tried model whose cooldown has expired is readmitted; otherwise retrying stops and the turn fails normally.
+- When a request fails with a rotate trigger, the `retry` hook advances to the next untried healthy free model in the same provider group, sets a short retry delay, and OpenCode retries the same step; `experimental.model.resolve` supplies the new model. If no untried healthy model remains it falls back to an untried model that is still cooling, then to a previously tried model whose cooldown has expired; otherwise retrying stops and the turn fails normally.
 - Resets the tried set on success, interruption, or new input. The working model stays the session's current model until a later failure; new sessions start from the selected free model when it is healthy, otherwise the first healthy free model in the provider group. Model changes in the UI reset rotation state.
 - A selected model variant (for example `#high`) is preserved when the routed model is the same id; variants are not carried across to a different model id.
 - **Free Scout health:** a failed model enters a cooldown (`cooldownMs`, default 5 minutes); new sessions and rotations prefer healthy models, falling back to cached models only when all remaining untried models are cooling. A success event clears consecutive failures and cooldown.
@@ -51,7 +51,7 @@ Request/policy errors (`provider.invalid-request`, `provider.content-filter`) an
 
 ## Install and verify
 
-1. Copy `index.ts` and `logic.ts` into `~/.config/opencode/oracle-plugins/free-models/` (outside auto-discovery, so the config entry does not load the same id twice).
+1. Copy `index.ts` and `logic.ts` into `~/.config/opencode/local-plugins/free-models/` (outside auto-discovery, so the config entry does not load the same id twice).
 2. Add the plugin entry to global `opencode.json(c)` and reload. Confirm `GET /api/agent?location[directory]=<dir>` lists `free` with a free model, and `GET /api/plugin?location[directory]=<dir>` lists `opencode.free-models` active.
 3. Start a session with agent `free` and watch the server log for `[free-models] rotating agent=free <from> -> <to> reason=...` or `[free-models] exhausted ...`.
 

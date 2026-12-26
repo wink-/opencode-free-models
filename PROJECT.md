@@ -48,3 +48,4 @@ Let an agent run entirely on no-input-price OpenCode models while automatically 
 
 - 2026-12-26: Chartered and built; free model discovery, free agent registration, resolve/retry rotation, tests and docs; stage `lab`.
 - 2026-12-26: Added Free Scout upgrade: dynamic catalog refresh, per-model cooldown/health circuit breaker, `free_models_status` and `free_models_refresh` tools; 23 tests.
+- 2026-12-26: Independent review hardening, isolated 2.6.7 load evidence, and `lab eval` pass; stage `evaluated`.
