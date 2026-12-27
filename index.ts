@@ -47,6 +47,26 @@ export default Plugin.define({
             return { content: formatRefreshResult(result) }
           },
         })
+        editor.add({
+          name: "free_models_events",
+          description: "Show recent telemetry events from the ring buffer (rotate-attempt, rotate-success, exhausted, cooldown-skip, catalog-refresh, unload).",
+          options: { codemode: true },
+          input: {
+            type: "object",
+            properties: {
+              sessionID: { type: "string", description: "Optional session ID; defaults to the calling session." },
+            },
+            additionalProperties: false,
+          },
+          execute: async (input: any, context: any) => {
+            const rot = rotator
+            if (rot.telemetry) {
+              const events = rot.telemetry.getAll()
+              return { content: JSON.stringify(events.slice(-50), null, 2) }
+            }
+            return { content: "no telemetry available" }
+          },
+        })
       })
       cleanups.push(async () => {
         await tools.dispose?.()

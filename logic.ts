@@ -105,6 +105,21 @@ export type ModelStatus = {
   lastSuccessAt?: number
 }
 
+export type TelemetryKind = "rotate-attempt" | "rotate-success" | "exhausted" | "cooldown-skip" | "catalog-refresh" | "unload"
+
+export type TelemetryEvent = {
+  timestamp: number
+  kind: TelemetryKind
+  agent?: string
+  from?: string
+  to?: string
+  reason?: string
+  provider?: string
+  attempt?: number
+  triedCount?: number
+  sessionID?: string
+}
+
 export type FreeStatus = {
   agent: string
   explicitModels: boolean
@@ -116,6 +131,11 @@ export type FreeStatus = {
   lastRefreshAt?: number
   lastRefreshError?: string
   rotation?: { providerID: string; currentId: string; tried: number }
+  telemetry?: {
+    capacity: number
+    size: number
+    recent: TelemetryEvent[]
+  }
 }
 
 function normVariant(variant: string | undefined): string | undefined {
@@ -197,6 +217,51 @@ export function discoverFreeModels(models: readonly ModelInfoLike[] | null | und
 
 function isNonNegativeNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0
+}
+
+export function sanitizeReason(value: unknown, max = 120): string | undefined {
+  if (typeof value !== "string") return undefined
+  // Strip control chars (including newlines) and cap length to avoid leaking secrets/customer text.
+  const cleaned = value.replace(/[\x00-\x1f\x7f]+/g, " ").trim()
+  if (!cleaned) return undefined
+  return cleaned.length > max ? cleaned.slice(0, max) : cleaned
+}
+
+export class RingBuffer<T> {
+  private buf: Array<T | undefined>
+  private head = 0
+  private count = 0
+
+  constructor(private readonly capacity: number) {
+    if (!Number.isInteger(capacity) || capacity <= 0) throw new Error("RingBuffer capacity must be a positive integer")
+    this.buf = new Array<T | undefined>(capacity).fill(undefined)
+  }
+
+  push(item: T): void {
+    this.buf[this.head] = item
+    this.head = (this.head + 1) % this.capacity
+    if (this.count < this.capacity) this.count += 1
+  }
+
+  size(): number {
+    return this.count
+  }
+
+  getAll(): T[] {
+    const out: T[] = []
+    const start = (this.head - this.count + this.capacity) % this.capacity
+    for (let i = 0; i < this.count; i++) {
+      const item = this.buf[(start + i) % this.capacity]
+      if (item !== undefined) out.push(item)
+    }
+    return out
+  }
+
+  clear(): void {
+    this.buf.fill(undefined)
+    this.head = 0
+    this.count = 0
+  }
 }
 
 export function normalizeOptions(raw: unknown, discovered: readonly ModelRef[] = []): NormalizedFreeOptions {
@@ -328,6 +393,24 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
   let lastRefreshError: string | undefined
   let refreshTimer: any
   let disposed = false
+  const telemetry = new RingBuffer<TelemetryEvent>(100)
+
+  function recordEvent(event: Omit<TelemetryEvent, "timestamp"> & { timestamp?: number }): void {
+    const sanitized: TelemetryEvent = {
+      timestamp: event.timestamp ?? now(),
+      kind: event.kind,
+    }
+    if (event.agent) sanitized.agent = event.agent
+    if (event.from) sanitized.from = event.from
+    if (event.to) sanitized.to = event.to
+    const reason = sanitizeReason(event.reason)
+    if (reason) sanitized.reason = reason
+    if (event.provider) sanitized.provider = event.provider
+    if (typeof event.attempt === "number" && Number.isFinite(event.attempt)) sanitized.attempt = event.attempt
+    if (typeof event.triedCount === "number" && Number.isFinite(event.triedCount)) sanitized.triedCount = event.triedCount
+    if (event.sessionID) sanitized.sessionID = event.sessionID
+    telemetry.push(sanitized)
+  }
 
   function healthKey(providerID: string, id: string): string {
     return `${providerID}/${id}`
@@ -423,6 +506,16 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
     st.tried.add(failedId)
     const reason = String((event.error as { type?: unknown })?.type ?? "error")
     markFailure(model.providerID, failedId, reason)
+    recordEvent({
+      kind: "rotate-attempt",
+      agent: event.agent,
+      from: failedId,
+      reason,
+      provider: model.providerID,
+      attempt: event.attempt,
+      triedCount: st.tried.size,
+      sessionID: sid,
+    })
     const startIndex = Math.max(0, ids.indexOf(failedId))
     let nextHealthy: string | undefined
     let nextAny: string | undefined
@@ -430,7 +523,21 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
       const candidate = ids[(startIndex + step) % ids.length]
       if (st.tried.has(candidate)) continue
       if (!nextAny) nextAny = candidate
-      if (!nextHealthy && !isCooling(model.providerID, candidate)) {
+      if (isCooling(model.providerID, candidate)) {
+        recordEvent({
+          kind: "cooldown-skip",
+          agent: event.agent,
+          from: failedId,
+          to: candidate,
+          reason: "cooling",
+          provider: model.providerID,
+          attempt: event.attempt,
+          triedCount: st.tried.size,
+          sessionID: sid,
+        })
+        continue
+      }
+      if (!nextHealthy) {
         nextHealthy = candidate
         break
       }
@@ -454,11 +561,32 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
     const next = nextHealthy ?? nextAny
     if (!next) {
       if (event.decision) event.decision = { retry: false }
+      recordEvent({
+        kind: "exhausted",
+        agent: event.agent,
+        from: failedId,
+        reason,
+        provider: model.providerID,
+        attempt: event.attempt,
+        triedCount: st.tried.size,
+        sessionID: sid,
+      })
       log(`[free-models] exhausted agent=${event.agent} tried=${st.tried.size} reason=${reason}`)
       return
     }
     st.currentId = next
     if (event.decision) event.decision = { retry: true, delay: config.retryDelayMs }
+    recordEvent({
+      kind: "rotate-success",
+      agent: event.agent,
+      from: failedId,
+      to: next,
+      reason,
+      provider: model.providerID,
+      attempt: event.attempt,
+      triedCount: st.tried.size,
+      sessionID: sid,
+    })
     log(`[free-models] rotating agent=${event.agent} ${failedId} -> ${next} reason=${reason}`)
   }
 
@@ -500,7 +628,13 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
     if (added.length > 0 || removed.length > 0) {
       log(`[free-models] catalog refreshed total=${config.models.length} added=${added.length} removed=${removed.length}`)
     }
-    return { ok: true, total: config.models.length, added, removed, models: config.models.map(formatModel), lastRefreshAt }
+    const result: RefreshResult = { ok: true, total: config.models.length, added, removed, models: config.models.map(formatModel), lastRefreshAt }
+    recordEvent({
+      kind: "catalog-refresh",
+      reason: added.length > 0 || removed.length > 0 ? "updated" : "unchanged",
+      triedCount: config.models.length,
+    })
+    return result
   }
 
   async function refreshNow(): Promise<RefreshResult> {
@@ -521,6 +655,7 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
       }
       if (!Array.isArray(models) || models.length === 0) {
         lastRefreshError = "empty_catalog"
+        recordEvent({ kind: "catalog-refresh", reason: "empty_catalog", triedCount: config.models.length })
         log("[free-models] catalog refresh failed reason=empty_catalog; keeping previous models")
         return { ok: false, reason: "empty_catalog", total: config.models.length, added: [], removed: [], models: currentRefs, lastRefreshAt }
       }
@@ -529,6 +664,7 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
       return result
     } catch {
       lastRefreshError = "catalog_error"
+      recordEvent({ kind: "catalog-refresh", reason: "catalog_error", triedCount: config.models.length })
       log("[free-models] catalog refresh failed reason=catalog_error")
       return { ok: false, reason: "catalog_error", total: config.models.length, added: [], removed: [], models: currentRefs, lastRefreshAt }
     }
@@ -638,7 +774,9 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
       if (refreshTimer && typeof refreshTimer.unref === "function") refreshTimer.unref()
     }
     return async () => {
+      if (disposed) return
       disposed = true
+      recordEvent({ kind: "unload", reason: "dispose" })
       controller.abort()
       if (refreshTimer !== undefined) {
         try { unschedule(refreshTimer) } catch {}
