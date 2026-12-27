@@ -41,6 +41,7 @@ export const STRONG_AND_TRANSIENT_ERROR_TYPES = [
 
 export type FreeOptions = {
   agent?: string
+  extraAgents?: string[]
   models?: Array<string | ModelRef>
   errors?: string[]
   retryDelayMs?: number
@@ -52,6 +53,7 @@ export type FreeOptions = {
 
 export type NormalizedFreeOptions = {
   agent: string
+  routeAgents: string[]
   models: ModelRef[]
   byProvider: Map<string, string[]>
   errors: Set<string>
@@ -201,10 +203,15 @@ export function normalizeOptions(raw: unknown, discovered: readonly ModelRef[] =
   const options = raw === undefined || raw === null ? {} : raw
   if (typeof options !== "object" || Array.isArray(options)) throw new Error("options must be an object")
   const opts = options as Record<string, unknown>
-  const allowed = new Set(["agent", "models", "errors", "retryDelayMs", "registerAgent", "cooldownMs", "refreshIntervalMs", "log"])
+  const allowed = new Set(["agent", "extraAgents", "models", "errors", "retryDelayMs", "registerAgent", "cooldownMs", "refreshIntervalMs", "log"])
   for (const key of Object.keys(opts)) if (!allowed.has(key)) throw new Error(`unknown option ${JSON.stringify(key)}`)
   const agent = opts.agent === undefined ? FREE_AGENT : opts.agent
   if (typeof agent !== "string" || !agent || /\s/.test(agent)) throw new Error("agent must be a non-empty agent id")
+  const extraAgents = opts.extraAgents === undefined ? [] : opts.extraAgents
+  if (!Array.isArray(extraAgents) || extraAgents.some((a) => typeof a !== "string" || !a || /\s/.test(a))) {
+    throw new Error("extraAgents must be an array of non-empty agent ids")
+  }
+  const routeAgents = [...new Set([agent, ...(extraAgents as string[])])]
   if (opts.registerAgent !== undefined && typeof opts.registerAgent !== "boolean") throw new Error("registerAgent must be a boolean")
   const retryDelayMs = opts.retryDelayMs === undefined ? 100 : opts.retryDelayMs
   if (typeof retryDelayMs !== "number" || !Number.isFinite(retryDelayMs) || retryDelayMs < 0) throw new Error("retryDelayMs must be a non-negative number")
@@ -243,6 +250,7 @@ export function normalizeOptions(raw: unknown, discovered: readonly ModelRef[] =
   }
   return {
     agent,
+    routeAgents,
     models,
     byProvider,
     errors,
@@ -388,7 +396,7 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
   }
 
   function resolveModel(event: { sessionID?: string; agent?: string; kind?: string; model?: ModelRef }): void {
-    if (!event || event.agent !== config.agent) return
+    if (!event || typeof event.agent !== "string" || !config.routeAgents.includes(event.agent)) return
     const sid = event.sessionID
     const model = event.model
     if (!sid || !model || typeof model.providerID !== "string") return
@@ -401,7 +409,7 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
   }
 
   function retry(event: { sessionID?: string; agent?: string; model?: ModelRef; error?: unknown; attempt?: number; decision?: { retry?: boolean; delay?: number } }): void {
-    if (!event || event.agent !== config.agent) return
+    if (!event || typeof event.agent !== "string" || !config.routeAgents.includes(event.agent)) return
     if (!isRotateError(event.error, config.errors)) return
     const sid = event.sessionID
     const model = event.model
@@ -446,12 +454,12 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
     const next = nextHealthy ?? nextAny
     if (!next) {
       if (event.decision) event.decision = { retry: false }
-      log(`[free-models] exhausted agent=${config.agent} tried=${st.tried.size} reason=${reason}`)
+      log(`[free-models] exhausted agent=${event.agent} tried=${st.tried.size} reason=${reason}`)
       return
     }
     st.currentId = next
     if (event.decision) event.decision = { retry: true, delay: config.retryDelayMs }
-    log(`[free-models] rotating agent=${config.agent} ${failedId} -> ${next} reason=${reason}`)
+    log(`[free-models] rotating agent=${event.agent} ${failedId} -> ${next} reason=${reason}`)
   }
 
   function applyCatalog(models: readonly ModelRef[]): RefreshResult {

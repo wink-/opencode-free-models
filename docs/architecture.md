@@ -23,11 +23,11 @@ status: draft
 | Tools | `free_models_status` (health + rotation summary) and `free_models_refresh` | `index.ts`, `logic.ts` |
 | Hooks | `experimental.model.resolve` supplies current free model; `retry` advances on rotate errors and requests retry | `logic.ts` |
 | Reset listener | Clears tried set on success/interrupt/input; resets state on model selection/archive | `logic.ts`, `index.ts` |
-| Tests | 25 unit tests with mock hooks/contexts/catalog/timers | `logic.test.ts` |
+| Tests | 26 unit tests with mock hooks/contexts/catalog/timers | `logic.test.ts` |
 
 ## Hook flow
 
-1. `setup` loads the chat catalog, builds ordered provider groups (`opencode/...`, optionally `opencode-go/...`), registers the `free` agent (first model, mode `all`) if absent, and registers `experimental.model.resolve` and `retry`.
+1. `setup` loads the chat catalog, builds ordered provider groups (`opencode/...`, optionally `opencode-go/...`), registers the primary `agent` (first model, mode `all`) if absent, and registers `experimental.model.resolve` and `retry` for `routeAgents` (`agent` plus `extraAgents`).
 2. `experimental.model.resolve` for the configured free agent and provider returns the session's current free model id (same provider), carrying the selected variant only when the id is unchanged; other agents/providers pass through unchanged.
 3. On a provider failure whose type is in the rotate set, `retry` marks the failed model tried, chooses the next untried healthy free id in the same provider group, then readmits a tried model whose cooldown has expired, stores it as current and sets `decision = { retry: true, delay: retryDelayMs }`. When none remain it sets `decision = { retry: false }`.
 4. OpenCode retries the step; `experimental.model.resolve` supplies the new model. Success keeps that model, clears tried on the next success/input event, and marks the model successful.

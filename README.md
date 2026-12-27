@@ -15,6 +15,7 @@ Tested against OpenCode 2.6.7 V2 plugin contracts. Includes **Free Scout**: peri
 - A selected model variant (for example `#high`) is preserved when the routed model is the same id; variants are not carried across to a different model id.
 - **Free Scout health:** a failed model enters a cooldown (`cooldownMs`, default 5 minutes); new sessions and rotations prefer healthy models, falling back to cached models only when all remaining untried models are cooling. A success event clears consecutive failures and cooldown.
 - **Catalog refresh:** unless `models` is explicit, the plugin re-reads `ctx.model.list({types:["chat"]})` every `refreshIntervalMs` (default 5 minutes; 0 disables) and on `free_models_refresh`; added/removed models update rotation groups and logs contain only counts/reason codes. An empty or malformed catalog result fails closed as `reason=empty_catalog`, keeps the previous model list, and shows `lastRefreshError=empty_catalog` in status. If no free models were found at setup, a later successful refresh registers the `free` agent.
+- **Multiple agents:** `extraAgents` routes additional agent ids (for example `free-worker`) through the same free-model rotation and health state as the primary `agent`; unlisted agents are untouched.
 - **Tools:** `free_models_status` (models, cooldowns, failures/successes, current session rotation without echoing session IDs) and `free_models_refresh` (refresh now and report added/removed model refs).
 
 ## Rotate triggers (default)
@@ -32,6 +33,7 @@ Request/policy errors (`provider.invalid-request`, `provider.content-filter`) an
       "package": "./plugins/free-models",
       "options": {
         "agent": "free",
+        "extraAgents": ["free-worker"],
         "retryDelayMs": 100
       }
     }
@@ -60,7 +62,7 @@ Notes: `experimental.model.resolve` is an experimental OpenCode hook (2.6.7) and
 ## Development
 
 ```bash
-bun test          # 25 unit tests (mock hooks/contexts/catalog; no credentials, network or server)
+bun test          # 26 unit tests (mock hooks/contexts/catalog; no credentials, network or server)
 bash eval/evaluate.sh
 bash scripts/lab.sh   # tests + isolated OpenCode 2.6.7 load check when opencode is installed
 ```

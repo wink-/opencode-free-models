@@ -27,3 +27,4 @@ OpenCode stores one selected model per session and has no built-in fallback list
 - Because `experimental.model.resolve` is experimental, a future OpenCode release may require adaptation; the plugin is pinned/tested against 2.6.7.
 - Free quotas remain provider-controlled; exhausting all free models ends with a normal failure.
 - Health is passive (observed rotate failures/success events) and in-memory; it does not make extra model calls or store per-session IDs in outputs.
+- Add `extraAgents` so additional worker agent profiles (such as Oracle Free Worker) can share the same free-model rotation and health state without registering a second rotator.

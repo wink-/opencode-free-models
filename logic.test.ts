@@ -89,6 +89,10 @@ describe("normalizeOptions", () => {
     expect(() => normalizeOptions({ models: ["bad"] })).toThrow(/invalid model reference/)
     expect(() => normalizeOptions({ errors: [] })).toThrow(/non-empty/)
     expect(() => normalizeOptions({ agent: "" })).toThrow(/agent/)
+    expect(() => normalizeOptions({ extraAgents: "free-worker" })).toThrow(/extraAgents/)
+    expect(() => normalizeOptions({ extraAgents: ["ok", "bad agent"] })).toThrow(/extraAgents/)
+    const extra = normalizeOptions({ extraAgents: ["free-worker", "free", "free-worker"] }, [])
+    expect(extra.routeAgents).toEqual(["free", "free-worker"])
     expect(() => normalizeOptions({ retryDelayMs: -1 })).toThrow(/retryDelayMs/)
     expect(() => normalizeOptions({ bogus: true })).toThrow(/unknown option/)
   })
@@ -163,6 +167,25 @@ describe("rotator hooks and agent", () => {
     expect(ev.decision).toEqual({ retry: false })
     expect(logs.join("\n")).toContain("exhausted agent=free tried=3 reason=provider.free-limit")
     expect(logs.join("\n")).not.toContain("ses_1")
+  })
+  test("extraAgents share the free rotation and logs name the calling agent", async () => {
+    const f = makeCtx()
+    const logs: string[] = []
+    const rot = createFreeRotator(f.ctx, { extraAgents: ["free-worker"], log: (m: string) => logs.push(m) }, discoverFreeModels(freeModels as any))
+    const ev: any = { sessionID: "ses_fw", agent: "free-worker", kind: "primary", model: { providerID: "opencode", id: "x" } }
+    rot.resolveModel(ev)
+    expect(ev.model).toEqual({ providerID: "opencode", id: "muse-ember-1.1-free" })
+    const other: any = { sessionID: "ses_o", agent: "other", kind: "primary", model: { providerID: "opencode", id: "x" } }
+    rot.resolveModel(other)
+    expect(other.model).toEqual({ providerID: "opencode", id: "x" })
+    const r: any = { sessionID: "ses_fw", agent: "free-worker", model: { providerID: "opencode", id: "muse-ember-1.1-free" }, error: { type: "provider.quota" }, decision: { retry: false } }
+    rot.retry(r)
+    expect(r.decision).toEqual({ retry: true, delay: 100 })
+    expect(logs.join("\n")).toContain("rotating agent=free-worker muse-ember-1.1-free -> flint-v1.1-free")
+    expect(rot.getStatus("ses_fw").rotation).toMatchObject({ currentId: "flint-v1.1-free" })
+    const primary: any = { sessionID: "ses_p", agent: "free", kind: "primary", model: { providerID: "opencode", id: "x" } }
+    rot.resolveModel(primary)
+    expect(primary.model).toEqual({ providerID: "opencode", id: "flint-v1.1-free" })
   })
   test("ignores non-trigger errors, other agents, and providers without free models", async () => {
     const f = makeCtx()
