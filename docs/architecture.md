@@ -8,22 +8,23 @@ status: draft
 
 # Overview
 
-`opencode-free-models` is an OpenCode V2 **server plugin** (`Plugin.define({ id: "opencode.free-models" })`). At setup it discovers free models (`opencode`/`opencode-go`, enabled, tools-capable, zero input cost), registers a `free` agent (mode `all`: primary picker and subagent-capable), installs two session hooks plus an event listener for state resets, exposes Free Scout status/refresh tools, and optionally refreshes the catalog on a timer.
+`opencode-free-models` is an OpenCode V2 **server plugin** (`Plugin.define({ id: "opencode.free-models" })`). At setup it discovers free models (`opencode`/`opencode-go`, enabled, tools-capable, zero input cost), registers a `free` agent (mode `all`: primary picker and subagent-capable), installs two session hooks plus an event listener for state resets, exposes Free Scout status/refresh/events tools plus bounded rotation telemetry, and optionally refreshes the catalog on a timer.
 
 ## Components
 
 | Component | Responsibility | Location |
 | --- | --- | --- |
-| Plugin entry | Fetches chat model catalog, discovers free models, attaches hooks/agent, registers `free_models_status` and `free_models_refresh` tools, wires catalog refresh | `index.ts` |
+| Plugin entry | Fetches chat model catalog, discovers free models, attaches hooks/agent, registers `free_models_status`, `free_models_refresh` and `free_models_events` tools, wires catalog refresh | `index.ts` |
 | Model discovery | Filters catalog by provider, enabled, tools capability and zero input cost | `logic.ts` |
 | Options | Validates agent id, explicit model list, error triggers, retry delay, cooldown and refresh intervals | `logic.ts` |
 | Rotation state | Per-session `{providerID, currentId, tried}`; chooses next untried same-provider free model | `logic.ts` |
 | Health/circuit breaker | Per-model `{failures, successes, consecutiveFailures, cooldownUntil, lastError, timestamps}`; new sessions skip cooling models and retries prefer healthy candidates | `logic.ts` |
 | Catalog refresh | Timer or tool re-reads chat catalog; deduplicates, updates provider groups and stale rotations; failures (`catalog_error`, `empty_catalog`) keep the prior list; registers the free agent if models appear after an empty setup | `logic.ts`, `index.ts` |
-| Tools | `free_models_status` (health + rotation summary) and `free_models_refresh` | `index.ts`, `logic.ts` |
+| Tools | `free_models_status` (health + rotation + telemetry summary), `free_models_refresh`, and `free_models_events` (last 50 telemetry events JSON, optional sessionID filter) | `index.ts`, `logic.ts` |
+| Telemetry | Per-rotator RingBuffer (capacity 100, oldest-first wrap); records `rotate-attempt`, `rotate-success`, `exhausted`, `cooldown-skip`, `catalog-refresh`, `unload`; sanitizes reason strings | `logic.ts` |
 | Hooks | `experimental.model.resolve` supplies current free model; `retry` advances on rotate errors and requests retry | `logic.ts` |
 | Reset listener | Clears tried set on success/interrupt/input; resets state on model selection/archive | `logic.ts`, `index.ts` |
-| Tests | 26 unit tests with mock hooks/contexts/catalog/timers | `logic.test.ts` |
+| Tests | 31 unit tests with mock hooks/contexts/catalog/timers and tool wiring | `logic.test.ts`, `index.test.ts` |
 
 ## Hook flow
 
@@ -39,3 +40,4 @@ status: draft
 - OpenCode's hard retry attempt limit bounds same-turn rotation; the free list has varied from 8 to 9 models during catalog changes.
 - Cooldowns are in-memory only (lost on reload); catalog refresh never deletes/installs models and failures (including an empty catalog) preserve the previous non-empty list.
 - No prompts are sent, no credentials or network I/O are handled, and logs contain only agent/model ids and reason codes.
+- Telemetry is in-memory only (per rotator instance, lost on reload), bounded to 100 events; reasons are control-character stripped and capped at 120 chars. `free_models_events` includes session IDs from recorded events when present; `free_models_status`/formatStatus does not.

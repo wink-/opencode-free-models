@@ -105,6 +105,8 @@ export type ModelStatus = {
   lastSuccessAt?: number
 }
 
+export const TELEMETRY_CAPACITY = 100
+
 export type TelemetryKind = "rotate-attempt" | "rotate-success" | "exhausted" | "cooldown-skip" | "catalog-refresh" | "unload"
 
 export type TelemetryEvent = {
@@ -369,6 +371,10 @@ export function formatStatus(status: FreeStatus): string {
   } else {
     lines.push("rotation none")
   }
+  if (status.telemetry) {
+    const kinds = status.telemetry.recent.slice(-5).map((event) => event.kind).join(",") || "none"
+    lines.push(`telemetry capacity=${status.telemetry.capacity} size=${status.telemetry.size} recentKinds=${kinds}`)
+  }
   return lines.join("\n")
 }
 
@@ -393,7 +399,7 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
   let lastRefreshError: string | undefined
   let refreshTimer: any
   let disposed = false
-  const telemetry = new RingBuffer<TelemetryEvent>(100)
+  const telemetry = new RingBuffer<TelemetryEvent>(TELEMETRY_CAPACITY)
 
   function recordEvent(event: Omit<TelemetryEvent, "timestamp"> & { timestamp?: number }): void {
     const sanitized: TelemetryEvent = {
@@ -702,7 +708,17 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
       lastRefreshAt,
       lastRefreshError,
       rotation: st ? { providerID: st.providerID, currentId: st.currentId, tried: st.tried.size } : undefined,
+      telemetry: {
+        capacity: TELEMETRY_CAPACITY,
+        size: telemetry.size(),
+        recent: telemetry.getAll(),
+      },
     }
+  }
+
+  function getTelemetry(sessionID?: string): TelemetryEvent[] {
+    const events = telemetry.getAll()
+    return sessionID ? events.filter((event) => event.sessionID === sessionID) : events
   }
 
   const registrations: RegistrationLike[] = []
@@ -788,7 +804,7 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
     }
   }
 
-  return { config, setup, resolveModel, retry, states, health, log, applyCatalog, refreshNow, getStatus }
+  return { config, setup, resolveModel, retry, states, health, log, applyCatalog, refreshNow, getStatus, getTelemetry }
 }
 
 export async function attachFreeModels(ctx: ContextLike, rawOptions: unknown, discovered: readonly ModelRef[], deps: RotatorDeps = {}): Promise<() => Promise<void>> {

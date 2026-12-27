@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { createFreeRotator, discoverFreeModels, formatRefreshResult, formatStatus, isRotateError, normalizeOptions } from "./logic.ts"
+import { RingBuffer, TELEMETRY_CAPACITY, createFreeRotator, discoverFreeModels, formatRefreshResult, formatStatus, isRotateError, normalizeOptions, sanitizeReason } from "./logic.ts"
 
 const freeModels = [
   { providerID: "opencode", id: "muse-ember-1.1-free", enabled: true, capabilities: { tools: true }, cost: [{ input: 0, output: 0 }] },
@@ -513,5 +513,96 @@ describe("free-scout: options, cooldowns, refresh and status", () => {
     expect(text).toContain("lastError=provider.quota")
     expect(text).toContain("rotation provider=opencode current=flint-v1.1-free tried=1")
     expect(text).not.toContain("ses_secret_1")
+  })
+})
+
+
+describe("telemetry", () => {
+  test("RingBuffer keeps oldest-first order and wraps cleanly at capacity", () => {
+    const rb = new RingBuffer<number>(5)
+    for (let i = 0; i < 7; i++) rb.push(i)
+    expect(rb.size()).toBe(5)
+    expect(rb.getAll()).toEqual([2, 3, 4, 5, 6])
+    rb.clear()
+    expect(rb.size()).toBe(0)
+    expect(rb.getAll()).toEqual([])
+    expect(() => new RingBuffer<number>(0)).toThrow(/capacity/)
+    expect(() => new RingBuffer<number>(1.5)).toThrow(/capacity/)
+  })
+
+  test("sanitizeReason strips control characters and caps length", () => {
+    expect(sanitizeReason("provider.quota")).toBe("provider.quota")
+    expect(sanitizeReason("bad\nreason\twith\u0000control")).toBe("bad reason with control")
+    expect(sanitizeReason("   ")).toBeUndefined()
+    expect(sanitizeReason(123)).toBeUndefined()
+    expect(sanitizeReason("x".repeat(200))?.length).toBe(120)
+  })
+
+  test("retry/status expose rotation telemetry with oldest-first events and session filter", () => {
+    const f = makeCtx()
+    let clock = 1000
+    const rot = createFreeRotator(f.ctx, { cooldownMs: 1000, refreshIntervalMs: 0, log: () => {} }, discoverFreeModels(freeModels as any), { now: () => clock })
+    const ev = { sessionID: "ses_1", agent: "free", kind: "primary", model: { providerID: "opencode", id: "" } }
+    rot.resolveModel(ev)
+    expect(ev.model!.id).toBe("muse-ember-1.1-free")
+    rot.retry({ sessionID: "ses_1", agent: "free", model: { providerID: "opencode", id: "muse-ember-1.1-free" }, error: { type: "provider.quota" }, attempt: 1, decision: { retry: false } })
+    rot.retry({ sessionID: "ses_2", agent: "free", model: { providerID: "opencode", id: "flint-v1.1-free" }, error: { type: "provider.rate-limit" }, attempt: 2, decision: { retry: false } })
+    rot.retry({ sessionID: "ses_3", agent: "free", model: { providerID: "opencode", id: "hy4-flash-free" }, error: { type: "provider.quota" }, attempt: 3, decision: { retry: false } })
+    const all = rot.getTelemetry()
+    expect(all.map((e) => e.kind)).toEqual([
+      "rotate-attempt",
+      "rotate-success",
+      "rotate-attempt",
+      "rotate-success",
+      "rotate-attempt",
+      "cooldown-skip",
+      "cooldown-skip",
+      "rotate-success",
+    ])
+    expect(all[0]).toMatchObject({ kind: "rotate-attempt", agent: "free", from: "muse-ember-1.1-free", reason: "provider.quota", provider: "opencode", attempt: 1, triedCount: 1, sessionID: "ses_1" })
+    expect(all[1]).toMatchObject({ kind: "rotate-success", from: "muse-ember-1.1-free", to: "flint-v1.1-free" })
+    expect(all[5]).toMatchObject({ kind: "cooldown-skip", to: "muse-ember-1.1-free", reason: "cooling" })
+    expect(rot.getTelemetry("ses_1").every((e) => e.sessionID === "ses_1")).toBe(true)
+    expect(rot.getTelemetry("ses_1").length).toBe(2)
+    expect(rot.getTelemetry("missing")).toEqual([])
+    const status = rot.getStatus("ses_1")
+    expect(status.telemetry?.capacity).toBe(TELEMETRY_CAPACITY)
+    expect(status.telemetry?.size).toBe(8)
+    expect(status.telemetry?.recent.map((e) => e.kind)).toEqual(all.map((e) => e.kind))
+    expect(formatStatus(status)).toContain("telemetry capacity=100 size=8 recentKinds=rotate-success,rotate-attempt,cooldown-skip,cooldown-skip,rotate-success")
+  })
+
+  test("exhausted, catalog-refresh, and unload events are recorded; buffer remains bounded", async () => {
+    const f = makeCtx()
+    let catalog = [
+      { providerID: "opencode", id: "muse-ember-1.1-free", enabled: true, capabilities: { tools: true }, cost: [{ input: 0, output: 0 }] },
+      { providerID: "opencode", id: "flint-v1.1-free", enabled: true, capabilities: { tools: true }, cost: [{ input: 0, output: 0 }] },
+    ]
+    const rot = createFreeRotator(f.ctx, { refreshIntervalMs: 0, cooldownMs: 0, log: () => {} }, discoverFreeModels(catalog as any), {
+      refreshCatalog: async () => discoverFreeModels(catalog as any),
+    })
+    const cleanup = await rot.setup()
+    const r1: any = { sessionID: "ses_1", agent: "free", model: { providerID: "opencode", id: "muse-ember-1.1-free" }, error: { type: "provider.quota" }, decision: { retry: false } }
+    rot.retry(r1)
+    const r2: any = { sessionID: "ses_1", agent: "free", model: { providerID: "opencode", id: "flint-v1.1-free" }, error: { type: "provider.quota" }, decision: { retry: false } }
+    rot.retry(r2)
+    expect(r2.decision).toEqual({ retry: false })
+    const refreshed = await rot.refreshNow()
+    expect(refreshed.ok).toBe(true)
+    await cleanup()
+    const kinds = rot.getTelemetry().map((e) => e.kind)
+    expect(kinds).toContain("rotate-attempt")
+    expect(kinds).toContain("rotate-success")
+    expect(kinds).toContain("exhausted")
+    expect(kinds).toContain("catalog-refresh")
+    expect(kinds).toContain("unload")
+    // Bounded buffer: capacity 100, oldest-first after wrap.
+    for (let i = 0; i < 130; i++) {
+      rot.retry({ sessionID: `ses_${i}`, agent: "free", model: { providerID: "opencode", id: "muse-ember-1.1-free" }, error: { type: "provider.quota" }, decision: { retry: false } })
+    }
+    const recent = rot.getTelemetry()
+    expect(recent.length).toBe(TELEMETRY_CAPACITY)
+    expect(rot.getStatus().telemetry?.size).toBe(TELEMETRY_CAPACITY)
+    expect(recent[recent.length - 1].sessionID).toBe("ses_129")
   })
 })

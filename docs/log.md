@@ -1,5 +1,8 @@
 # Documentation Update Log
 
+## 2026-12-27
+* **Update**: Added rotation telemetry (bounded 100-event ring buffer, event recording, sanitized reasons), `free_models_events` tool, `free_models_status` telemetry summary, and 5 new unit tests including tool wiring (31 tests); repaired wiring/evidence from worker report.
+
 ## 2026-12-26
 * **Creation**: Initialized the opencode-free-models plugin, tests and documentation.
 * **Update**: Added Free Scout: live catalog refresh, cooldowns/health circuit breaker, status/refresh tools and 8 new tests (19 total).

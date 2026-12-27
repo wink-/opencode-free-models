@@ -54,17 +54,13 @@ export default Plugin.define({
           input: {
             type: "object",
             properties: {
-              sessionID: { type: "string", description: "Optional session ID; defaults to the calling session." },
+              sessionID: { type: "string", description: "Optional session ID filter; omit to show all recent events." },
             },
             additionalProperties: false,
           },
-          execute: async (input: any, context: any) => {
-            const rot = rotator
-            if (rot.telemetry) {
-              const events = rot.telemetry.getAll()
-              return { content: JSON.stringify(events.slice(-50), null, 2) }
-            }
-            return { content: "no telemetry available" }
+          execute: async (input: any) => {
+            const events = rotator.getTelemetry(input?.sessionID)
+            return { content: JSON.stringify(events.slice(-50), null, 2) }
           },
         })
       })
