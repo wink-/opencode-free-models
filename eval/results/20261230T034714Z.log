@@ -1,0 +1,17 @@
+project: opencode-free-models
+command: bash eval/evaluate.sh
+time_utc: 2026-12-30T03:47:14Z
+exit_code: 0
+---- output ----
+bun test v1.4.5 (a7733435c)
+
+index.test.ts:
+
+logic.test.ts:
+
+ 42 pass
+ 0 fail
+ 256 expect() calls
+Ran 42 tests across 2 files. [185.00ms]
+okf_check: 4 markdown file(s), 2 concept(s), 0 error(s), 0 warning(s)
+PASS: objective evaluation

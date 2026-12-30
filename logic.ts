@@ -48,6 +48,7 @@ export type FreeOptions = {
   registerAgent?: boolean
   cooldownMs?: number
   refreshIntervalMs?: number
+  persistHealth?: boolean
   log?: (message: string) => void
 }
 
@@ -62,7 +63,12 @@ export type NormalizedFreeOptions = {
   cooldownMs: number
   refreshIntervalMs: number
   explicitModels: boolean
+  persistHealth: boolean
 }
+
+/** Namespaced key for opt-in durable health in the host's plugin storage. No session ids or prompts are stored. */
+export const HEALTH_STORAGE_KEY = "opencode.free-models:health:v1"
+const HEALTH_STORAGE_VERSION = 1
 
 export type ModelHealth = {
   failures: number
@@ -74,11 +80,26 @@ export type ModelHealth = {
   lastSuccessAt?: number
 }
 
+export type StorageLike = {
+  get(key: string): Promise<unknown>
+  set(key: string, value: unknown): Promise<void>
+  remove(key: string): Promise<void>
+}
+
 export type RotatorDeps = {
   now?: () => number
   setInterval?: (fn: () => void, ms: number) => any
   clearInterval?: (handle: any) => void
   refreshCatalog?: () => Promise<ModelRef[]>
+  /** Durable key/value storage (the host's `ctx.storage`); used only when `persistHealth` is enabled. */
+  storage?: StorageLike
+}
+
+/** Thrown when a refreshed catalog contains entries that are not valid model references. */
+export class MalformedCatalogError extends Error {
+  constructor(public readonly index: number, cause: unknown) {
+    super(`catalog[${index}] is not a valid model reference: ${cause instanceof Error ? cause.message : String(cause)}`)
+  }
 }
 
 export type RefreshResult = {
@@ -97,6 +118,8 @@ export type ModelStatus = {
   id: string
   cooling: boolean
   cooldownUntil?: number
+  /** Remaining cooldown in milliseconds while cooling (0 once expired). */
+  cooldownRemainingMs?: number
   failures: number
   successes: number
   consecutiveFailures: number
@@ -126,22 +149,39 @@ export type FreeStatus = {
   agent: string
   explicitModels: boolean
   total: number
+  healthy: number
   cooling: number
   models: ModelStatus[]
+  /** Rotation groups: one entry per provider with its ordered model ids. */
+  providers: Array<{ providerID: string; ids: string[] }>
+  /** The primary agent plus `extraAgents`, all routed through rotation. */
+  routeAgents: string[]
+  agentRegistered: boolean
   refreshIntervalMs: number
   cooldownMs: number
   lastRefreshAt?: number
+  /** Milliseconds since the last successful refresh; absent when it never succeeded. */
+  lastRefreshAgeMs?: number
   lastRefreshError?: string
   rotation?: { providerID: string; currentId: string; tried: number }
   telemetry?: {
     capacity: number
     size: number
     recent: TelemetryEvent[]
+    /** Count of buffered events per kind. */
+    summary: Record<string, number>
   }
 }
 
+export function summarizeTelemetry(events: readonly TelemetryEvent[]): Record<string, number> {
+  const summary: Record<string, number> = {}
+  for (const event of events) summary[event.kind] = (summary[event.kind] ?? 0) + 1
+  return summary
+}
+
 function normVariant(variant: string | undefined): string | undefined {
-  if (variant === undefined) return undefined
+  // Defensive: hosts pass a string, but a non-string variant must never make a hook throw.
+  if (typeof variant !== "string") return undefined
   const v = variant.trim()
   if (!v || v === "default") return undefined
   return v
@@ -270,7 +310,7 @@ export function normalizeOptions(raw: unknown, discovered: readonly ModelRef[] =
   const options = raw === undefined || raw === null ? {} : raw
   if (typeof options !== "object" || Array.isArray(options)) throw new Error("options must be an object")
   const opts = options as Record<string, unknown>
-  const allowed = new Set(["agent", "extraAgents", "models", "errors", "retryDelayMs", "registerAgent", "cooldownMs", "refreshIntervalMs", "log"])
+  const allowed = new Set(["agent", "extraAgents", "models", "errors", "retryDelayMs", "registerAgent", "cooldownMs", "refreshIntervalMs", "persistHealth", "log"])
   for (const key of Object.keys(opts)) if (!allowed.has(key)) throw new Error(`unknown option ${JSON.stringify(key)}`)
   const agent = opts.agent === undefined ? FREE_AGENT : opts.agent
   if (typeof agent !== "string" || !agent || /\s/.test(agent)) throw new Error("agent must be a non-empty agent id")
@@ -280,6 +320,7 @@ export function normalizeOptions(raw: unknown, discovered: readonly ModelRef[] =
   }
   const routeAgents = [...new Set([agent, ...(extraAgents as string[])])]
   if (opts.registerAgent !== undefined && typeof opts.registerAgent !== "boolean") throw new Error("registerAgent must be a boolean")
+  if (opts.persistHealth !== undefined && typeof opts.persistHealth !== "boolean") throw new Error("persistHealth must be a boolean")
   const retryDelayMs = opts.retryDelayMs === undefined ? 100 : opts.retryDelayMs
   if (typeof retryDelayMs !== "number" || !Number.isFinite(retryDelayMs) || retryDelayMs < 0) throw new Error("retryDelayMs must be a non-negative number")
   const cooldownMs = opts.cooldownMs === undefined ? 300000 : opts.cooldownMs
@@ -326,6 +367,7 @@ export function normalizeOptions(raw: unknown, discovered: readonly ModelRef[] =
     cooldownMs,
     refreshIntervalMs,
     explicitModels,
+    persistHealth: opts.persistHealth === true,
   }
 }
 
@@ -347,25 +389,38 @@ type AgentInfoLike = {
 type RegistrationLike = { dispose?: () => void | Promise<void> }
 
 type ContextLike = {
-  agent?: { transform(callback: (editor: { get(id: string): AgentInfoLike | undefined; update(id: string, update: (agent: AgentInfoLike) => void): void }) => void): Promise<RegistrationLike> }
+  agent?: {
+    transform(callback: (editor: { get(id: string): AgentInfoLike | undefined; update(id: string, update: (agent: AgentInfoLike) => void): void }) => void): Promise<RegistrationLike>
+    /** Re-runs agent transforms so a changed picker model is visible immediately. */
+    reload?: () => Promise<void>
+  }
   session: {
     hook(name: string, callback: (event: any) => any, options?: any): Promise<RegistrationLike>
   }
   event?: {
     subscribe(options: { types: string[]; signal: AbortSignal }): AsyncIterable<{ type: string; data?: { sessionID?: string } }>
   }
+  storage?: StorageLike
+}
+
+function sameRef(a: ModelRef | undefined, b: ModelRef | undefined): boolean {
+  return formatModel(a) === formatModel(b)
 }
 
 export function formatStatus(status: FreeStatus): string {
   const lines = [
-    `free-models agent=${status.agent} models=${status.total} cooling=${status.cooling} explicitModels=${status.explicitModels} refreshIntervalMs=${status.refreshIntervalMs} cooldownMs=${status.cooldownMs} lastRefreshAt=${status.lastRefreshAt ?? "never"}${status.lastRefreshError ? ` lastRefreshError=${status.lastRefreshError}` : ""}`,
+    `free-models agent=${status.agent} models=${status.total} healthy=${status.healthy} cooling=${status.cooling} explicitModels=${status.explicitModels} refreshIntervalMs=${status.refreshIntervalMs} cooldownMs=${status.cooldownMs} lastRefreshAt=${status.lastRefreshAt ?? "never"}${status.lastRefreshAgeMs !== undefined ? ` lastRefreshAgeMs=${status.lastRefreshAgeMs}` : ""}${status.lastRefreshError ? ` lastRefreshError=${status.lastRefreshError}` : ""}`,
   ]
   for (const m of status.models) {
     const parts = [`model=${m.ref} status=${m.cooling ? "cooling" : "ready"} failures=${m.failures} successes=${m.successes} consecutiveFailures=${m.consecutiveFailures}`]
-    if (m.cooling && m.cooldownUntil !== undefined) parts.push(`cooldownUntil=${new Date(m.cooldownUntil).toISOString()}`)
+    if (m.cooling && m.cooldownUntil !== undefined) parts.push(`cooldownUntil=${new Date(m.cooldownUntil).toISOString()}`, `cooldownRemainingMs=${m.cooldownRemainingMs ?? 0}`)
     if (m.lastError) parts.push(`lastError=${m.lastError}`)
     lines.push(parts.join(" "))
   }
+  if (status.providers.length > 0) {
+    lines.push(`providers ${status.providers.map((p) => `${p.providerID}=${p.ids.length}`).join(" ")}`)
+  }
+  lines.push(`routeAgents=${status.routeAgents.join(",")} agentRegistered=${status.agentRegistered}`)
   if (status.rotation) {
     lines.push(`rotation provider=${status.rotation.providerID} current=${status.rotation.currentId} tried=${status.rotation.tried}`)
   } else {
@@ -373,7 +428,8 @@ export function formatStatus(status: FreeStatus): string {
   }
   if (status.telemetry) {
     const kinds = status.telemetry.recent.slice(-5).map((event) => event.kind).join(",") || "none"
-    lines.push(`telemetry capacity=${status.telemetry.capacity} size=${status.telemetry.size} recentKinds=${kinds}`)
+    const counts = Object.entries(status.telemetry.summary).map(([kind, count]) => `${kind}:${count}`).join(",") || "none"
+    lines.push(`telemetry capacity=${status.telemetry.capacity} size=${status.telemetry.size} recentKinds=${kinds} counts=${counts}`)
   }
   return lines.join("\n")
 }
@@ -400,6 +456,63 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
   let refreshTimer: any
   let disposed = false
   const telemetry = new RingBuffer<TelemetryEvent>(TELEMETRY_CAPACITY)
+  const storage = config.persistHealth ? (deps.storage ?? ctx.storage) : undefined
+  let storageOK = !!storage && typeof storage.get === "function" && typeof storage.set === "function"
+  let lastPicker: ModelRef | undefined
+  let refreshing: Promise<RefreshResult> | undefined
+
+  /** Durable health contains only per-model counters and cooldown deadlines; never session ids, prompts or reasons beyond a type code. */
+  async function loadHealth(): Promise<void> {
+    if (!storageOK || !storage) return
+    try {
+      const raw = (await storage.get(HEALTH_STORAGE_KEY)) as { version?: unknown; models?: unknown } | undefined
+      if (!raw || typeof raw !== "object" || raw.version !== HEALTH_STORAGE_VERSION || !raw.models || typeof raw.models !== "object") return
+      const t = now()
+      for (const model of config.models) {
+        const entry = (raw.models as Record<string, unknown>)[healthKey(model.providerID, model.id)]
+        if (!entry || typeof entry !== "object") continue
+        const e = entry as Record<string, unknown>
+        if (!isNonNegativeNumber(e.failures) || !isNonNegativeNumber(e.successes) || !isNonNegativeNumber(e.consecutiveFailures) || !isNonNegativeNumber(e.cooldownUntil)) continue
+        const h = healthFor(model.providerID, model.id)
+        h.failures = e.failures
+        h.successes = e.successes
+        h.consecutiveFailures = e.consecutiveFailures
+        // A deadline far in the future means the clock moved; never cool a model longer than one cooldown.
+        h.cooldownUntil = e.cooldownUntil > t ? Math.min(e.cooldownUntil, t + config.cooldownMs) : 0
+        const lastError = sanitizeReason(e.lastError, 60)
+        if (lastError) h.lastError = lastError
+      }
+    } catch {
+      storageOK = false
+      log("[free-models] durable health unavailable reason=storage_read_error")
+    }
+  }
+
+  async function saveHealth(): Promise<void> {
+    if (!storageOK || !storage || !config.persistHealth) return
+    const models: Record<string, unknown> = {}
+    for (const model of config.models) {
+      const h = health.get(healthKey(model.providerID, model.id))
+      if (!h || (h.failures === 0 && h.successes === 0)) continue
+      models[healthKey(model.providerID, model.id)] = {
+        failures: h.failures,
+        successes: h.successes,
+        consecutiveFailures: h.consecutiveFailures,
+        cooldownUntil: h.cooldownUntil,
+        ...(h.lastError ? { lastError: h.lastError } : {}),
+      }
+    }
+    try {
+      await storage.set(HEALTH_STORAGE_KEY, { version: HEALTH_STORAGE_VERSION, savedAt: now(), models })
+    } catch {
+      storageOK = false
+      log("[free-models] durable health unavailable reason=storage_write_error")
+    }
+  }
+
+  function persistHealth(): void {
+    if (storageOK) void saveHealth()
+  }
 
   function recordEvent(event: Omit<TelemetryEvent, "timestamp"> & { timestamp?: number }): void {
     const sanitized: TelemetryEvent = {
@@ -445,6 +558,7 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
     h.lastError = errorType
     h.lastFailureAt = t
     h.cooldownUntil = config.cooldownMs > 0 ? t + config.cooldownMs : 0
+    persistHealth()
   }
 
   function markSuccess(providerID: string, id: string): void {
@@ -453,6 +567,12 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
     h.consecutiveFailures = 0
     h.cooldownUntil = 0
     h.lastSuccessAt = now()
+    persistHealth()
+  }
+
+  /** The model the `free` agent's picker shows: the first model that is not cooling, else the first model. */
+  function pickerModel(): ModelRef | undefined {
+    return config.models.find((model) => !isCooling(model.providerID, model.id)) ?? config.models[0]
   }
 
   function idsFor(providerID: string | undefined): string[] {
@@ -485,6 +605,15 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
   }
 
   function resolveModel(event: { sessionID?: string; agent?: string; kind?: string; model?: ModelRef }): void {
+    // A plugin bug must never fail the user's request: on any error the request is left untouched.
+    try {
+      resolveModelInner(event)
+    } catch {
+      log("[free-models] model.resolve hook error; request left unchanged")
+    }
+  }
+
+  function resolveModelInner(event: { sessionID?: string; agent?: string; kind?: string; model?: ModelRef }): void {
     if (!event || typeof event.agent !== "string" || !config.routeAgents.includes(event.agent)) return
     const sid = event.sessionID
     const model = event.model
@@ -498,6 +627,15 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
   }
 
   function retry(event: { sessionID?: string; agent?: string; model?: ModelRef; error?: unknown; attempt?: number; decision?: { retry?: boolean; delay?: number } }): void {
+    // On any error the retry decision is left exactly as the host set it.
+    try {
+      retryInner(event)
+    } catch {
+      log("[free-models] retry hook error; decision left unchanged")
+    }
+  }
+
+  function retryInner(event: { sessionID?: string; agent?: string; model?: ModelRef; error?: unknown; attempt?: number; decision?: { retry?: boolean; delay?: number } }): void {
     if (!event || typeof event.agent !== "string" || !config.routeAgents.includes(event.agent)) return
     if (!isRotateError(event.error, config.errors)) return
     const sid = event.sessionID
@@ -600,8 +738,14 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
     const next: ModelRef[] = []
     const seen = new Set<string>()
     for (let i = 0; i < models.length; i++) {
-      const parsed = parseModelRef(models[i], `catalog[${i}]`)
-      const key = formatModel(parsed)
+      let parsed: ModelRef
+      try {
+        parsed = parseModelRef(models[i], `catalog[${i}]`)
+      } catch (cause) {
+        throw new MalformedCatalogError(i, cause)
+      }
+      // Deduplicate by provider/id so rotation ids and status rows stay aligned even when variants differ.
+      const key = `${parsed.providerID}/${parsed.id}`
       if (seen.has(key)) continue
       seen.add(key)
       next.push(parsed)
@@ -631,6 +775,15 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
     }
     lastRefreshAt = now()
     lastRefreshError = undefined
+    // The agent transform reads the picker model when it runs; make the change visible now when the host supports it.
+    const picker = pickerModel()
+    const pickerChanged = !sameRef(picker, lastPicker)
+    lastPicker = picker
+    if (pickerChanged && agentRegistered && typeof ctx.agent?.reload === "function") {
+      try {
+        void Promise.resolve(ctx.agent.reload!()).catch(() => {})
+      } catch {}
+    }
     if (added.length > 0 || removed.length > 0) {
       log(`[free-models] catalog refreshed total=${config.models.length} added=${added.length} removed=${removed.length}`)
     }
@@ -643,37 +796,42 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
     return result
   }
 
-  async function refreshNow(): Promise<RefreshResult> {
+  function failRefresh(reason: "disposed" | "explicit_models" | "no_catalog_source" | "empty_catalog" | "malformed_catalog" | "catalog_error", currentRefs: string[]): RefreshResult {
+    if (reason !== "disposed" && reason !== "explicit_models" && reason !== "no_catalog_source") {
+      lastRefreshError = reason
+      recordEvent({ kind: "catalog-refresh", reason, triedCount: config.models.length })
+      log(`[free-models] catalog refresh failed reason=${reason}; keeping previous models`)
+    }
+    return { ok: false, reason, total: config.models.length, added: [], removed: [], models: currentRefs, lastRefreshAt }
+  }
+
+  async function doRefresh(): Promise<RefreshResult> {
     const currentRefs = config.models.map(formatModel)
-    if (disposed) {
-      return { ok: false, reason: "disposed", total: config.models.length, added: [], removed: [], models: currentRefs, lastRefreshAt }
-    }
-    if (config.explicitModels) {
-      return { ok: false, reason: "explicit_models", total: config.models.length, added: [], removed: [], models: currentRefs, lastRefreshAt }
-    }
-    if (!deps.refreshCatalog) {
-      return { ok: false, reason: "no_catalog_source", total: config.models.length, added: [], removed: [], models: currentRefs, lastRefreshAt }
-    }
+    if (disposed) return failRefresh("disposed", currentRefs)
+    if (config.explicitModels) return failRefresh("explicit_models", currentRefs)
+    if (!deps.refreshCatalog) return failRefresh("no_catalog_source", currentRefs)
     try {
       const models = await deps.refreshCatalog()
-      if (disposed) {
-        return { ok: false, reason: "disposed", total: config.models.length, added: [], removed: [], models: currentRefs, lastRefreshAt }
-      }
-      if (!Array.isArray(models) || models.length === 0) {
-        lastRefreshError = "empty_catalog"
-        recordEvent({ kind: "catalog-refresh", reason: "empty_catalog", triedCount: config.models.length })
-        log("[free-models] catalog refresh failed reason=empty_catalog; keeping previous models")
-        return { ok: false, reason: "empty_catalog", total: config.models.length, added: [], removed: [], models: currentRefs, lastRefreshAt }
-      }
+      if (disposed) return failRefresh("disposed", currentRefs)
+      // Fail closed: an empty or non-array result never empties the rotation groups.
+      if (!Array.isArray(models) || models.length === 0) return failRefresh("empty_catalog", currentRefs)
       const result = applyCatalog(models)
       await ensureAgent()
       return result
-    } catch {
-      lastRefreshError = "catalog_error"
-      recordEvent({ kind: "catalog-refresh", reason: "catalog_error", triedCount: config.models.length })
-      log("[free-models] catalog refresh failed reason=catalog_error")
-      return { ok: false, reason: "catalog_error", total: config.models.length, added: [], removed: [], models: currentRefs, lastRefreshAt }
+    } catch (error) {
+      if (error instanceof MalformedCatalogError) return failRefresh("malformed_catalog", currentRefs)
+      return failRefresh("catalog_error", currentRefs)
     }
+  }
+
+  /** Concurrent calls (timer plus tool) share one catalog read; each returns the same result. */
+  function refreshNow(): Promise<RefreshResult> {
+    if (!refreshing) {
+      refreshing = doRefresh().finally(() => {
+        refreshing = undefined
+      })
+    }
+    return refreshing
   }
 
   function getStatus(sessionID?: string): FreeStatus {
@@ -693,25 +851,36 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
         lastFailureAt: h?.lastFailureAt,
         lastSuccessAt: h?.lastSuccessAt,
       }
-      if (cooling && h) item.cooldownUntil = h.cooldownUntil
+      if (cooling && h) {
+        item.cooldownUntil = h.cooldownUntil
+        item.cooldownRemainingMs = Math.max(0, h.cooldownUntil - t)
+      }
       return item
     })
     const st = sessionID ? states.get(sessionID) : undefined
+    const providers: Array<{ providerID: string; ids: string[] }> = []
+    for (const [providerID, ids] of config.byProvider) providers.push({ providerID, ids })
     return {
       agent: config.agent,
       explicitModels: config.explicitModels,
       total: models.length,
+      healthy: models.length - models.filter((m) => m.cooling).length,
       cooling: models.filter((m) => m.cooling).length,
       models,
+      providers,
+      routeAgents: [...config.routeAgents],
+      agentRegistered,
       refreshIntervalMs: config.refreshIntervalMs,
       cooldownMs: config.cooldownMs,
       lastRefreshAt,
+      lastRefreshAgeMs: lastRefreshAt === undefined ? undefined : Math.max(0, t - lastRefreshAt),
       lastRefreshError,
       rotation: st ? { providerID: st.providerID, currentId: st.currentId, tried: st.tried.size } : undefined,
       telemetry: {
         capacity: TELEMETRY_CAPACITY,
         size: telemetry.size(),
         recent: telemetry.getAll(),
+        summary: summarizeTelemetry(telemetry.getAll()),
       },
     }
   }
@@ -726,17 +895,21 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
 
   async function ensureAgent(): Promise<void> {
     if (agentRegistered || disposed || !config.registerAgent || !ctx.agent) return
-    const first = config.models[0]
-    if (!first) return
+    if (config.models.length === 0) return
     agentRegistered = true
+    lastPicker = pickerModel()
     try {
+      // OpenCode re-runs agent transforms whenever agents are computed, so the picker model is read at
+      // run time (not captured here) and follows catalog changes. An agent defined outside this plugin is left untouched.
       const reg = await ctx.agent.transform((editor) => {
         if (editor.get(config.agent)) return
+        const picker = pickerModel()
+        if (!picker) return
         editor.update(config.agent, (agent) => {
           agent.name = "Free"
           agent.description = "Free-model agent: rotates across free OpenCode models until one works"
           agent.mode = "all"
-          agent.model = { providerID: first.providerID, id: first.id }
+          agent.model = { providerID: picker.providerID, id: picker.id }
         })
       })
       registrations.push(reg)
@@ -747,6 +920,7 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
   }
 
   async function setup(): Promise<() => Promise<void>> {
+    await loadHealth()
     await ensureAgent()
     if (!config.models[0]) log("[free-models] no free models available; hooks installed without targets")
     registrations.push(await ctx.session.hook("experimental.model.resolve", resolveModel as any))
@@ -801,10 +975,11 @@ export function createFreeRotator(ctx: ContextLike, rawOptions: unknown, discove
       for (const reg of registrations) {
         try { await reg.dispose?.() } catch {}
       }
+      await saveHealth()
     }
   }
 
-  return { config, setup, resolveModel, retry, states, health, log, applyCatalog, refreshNow, getStatus, getTelemetry }
+  return { config, setup, resolveModel, retry, states, health, log, applyCatalog, refreshNow, getStatus, getTelemetry, loadHealth, saveHealth }
 }
 
 export async function attachFreeModels(ctx: ContextLike, rawOptions: unknown, discovered: readonly ModelRef[], deps: RotatorDeps = {}): Promise<() => Promise<void>> {

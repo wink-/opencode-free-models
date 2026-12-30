@@ -8,7 +8,7 @@ x-lab-stage: evaluated
 x-lab-target: "opencode-plugin"
 x-lab-victory: "An OpenCode V2 server plugin that registers a free agent and, on provider failures, retries the same step across the available free models in order until one succeeds or all are tried, with unit tests and isolated-server load verification"
 x-lab-created: "2026-12-26T04:13:17Z"
-x-lab-updated: "2026-12-28T02:13:32Z"
+x-lab-updated: "2026-12-30T04:05:00Z"
 ---
 
 # opencode-free-models
@@ -32,7 +32,7 @@ Let an agent run entirely on no-input-price OpenCode models while automatically 
 - The plugin passes its Bun unit suite and loads in OpenCode 2.6.7 with the `free` agent registered.
 - A failing free model is followed by the next untried free model in the same provider group within the same step, stopping cleanly when exhausted; non-trigger errors, other agents and other providers are untouched.
 - Configuration fails closed on malformed input and explicit model lists work when auto-discovery is not wanted.
-- `free_models_status` reports health and cooldown state without session IDs; `free_models_refresh` updates models without a reload and preserves prior models on catalog errors or empty results (`empty_catalog`).
+- `free_models_status` reports health and cooldown state (healthy vs cooling, remaining cooldown, provider groups, refresh age) without session IDs, and the `free` agent's picker model follows catalog changes; `free_models_refresh` updates models without a reload and preserves prior models on catalog errors or empty results (`empty_catalog`).
 
 ## Non-goals
 
@@ -40,7 +40,7 @@ Let an agent run entirely on no-input-price OpenCode models while automatically 
 
 ## Evaluation plan
 
-- Objective checks: `bash scripts/test.sh` (`bun test`, 26 tests), `bash eval/evaluate.sh` (tests + OKF validation when the lab CLI is present).
+- Objective checks: `bash scripts/test.sh` (`bun test`, 42 tests), `bash eval/evaluate.sh` (tests + OKF validation when the lab CLI is present).
 - Judgment rubric: `eval/criteria.md`.
 - Promotion target and deploy owner: `opencode-plugin`; install locally on a host's OpenCode config.
 
@@ -51,3 +51,4 @@ Let an agent run entirely on no-input-price OpenCode models while automatically 
 - 2026-12-26: Independent review hardening, isolated 2.6.7 load evidence, and `lab eval` pass; stage `evaluated`.
 - 2026-12-26: Recheck follow-up: unload blocks later refreshes from registering the agent or changing models; tried models readmitted only after a real cooldown; 26 tests.
 - 2026-12-27: Added `extraAgents` routing so additional worker agents (Oracle Free Worker `free-worker`) share the free-model rotation; 26 tests.
+- 2026-12-30: Health/refresh UX: picker follows catalog, malformed-catalog fail-closed, refresh coalescing, hook error guards, richer status, opt-in durable health; 42 tests.
