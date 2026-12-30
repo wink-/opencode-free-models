@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { RingBuffer, TELEMETRY_CAPACITY, createFreeRotator, discoverFreeModels, formatRefreshResult, formatStatus, isRotateError, normalizeOptions, sanitizeReason } from "./logic.ts"
+import { MalformedCatalogError, RingBuffer, TELEMETRY_CAPACITY, createFreeRotator, discoverFreeModels, formatRefreshResult, formatStatus, isRotateError, normalizeOptions, sanitizeReason, summarizeTelemetry } from "./logic.ts"
 
 const freeModels = [
   { providerID: "opencode", id: "muse-ember-1.1-free", enabled: true, capabilities: { tools: true }, cost: [{ input: 0, output: 0 }] },
@@ -16,6 +16,8 @@ function makeCtx(models = freeModels) {
   const hooks: Record<string, any> = {}
   const disposals: string[] = []
   const agents: Record<string, any> = {}
+  const agentTransforms: Array<(editor: any) => void> = []
+  let reloads = 0
   let subscribed: any = null
   let aborted = false
   const eventQueue: any[] = []
@@ -24,9 +26,11 @@ function makeCtx(models = freeModels) {
     model: { async list(input: any) { return { data: models } } },
     agent: {
       async transform(cb: any) {
+        agentTransforms.push(cb)
         cb({ get: (id: string) => agents[id], update: (id: string, fn: any) => { if (!agents[id]) agents[id] = { id, name: id, mode: "primary" }; fn(agents[id]) } })
         return { dispose() { disposals.push("agent") } }
       },
+      async reload() { reloads += 1 },
     },
     session: {
       async hook(name: string, cb: any) {
@@ -51,7 +55,13 @@ function makeCtx(models = freeModels) {
     },
   }
   function push(ev: any) { eventQueue.push(ev); wake?.(); wake = undefined }
-  return { ctx, hooks, agents, disposals, push, getSubscribed: () => subscribed, isAborted: () => aborted }
+  /** Re-run the agent transform the way the host does when agents are recomputed: a fresh (non-cumulative) editor over user-defined agents only. */
+  function rerunAgentTransform(base: Record<string, any> = {}) {
+    const out: Record<string, any> = { ...base }
+    for (const cb of agentTransforms) cb({ get: (id: string) => out[id], update: (id: string, fn: any) => { if (!out[id]) out[id] = { id, name: id, mode: "primary" }; fn(out[id]) } })
+    return out
+  }
+  return { ctx, hooks, agents, agentTransforms, disposals, push, rerunAgentTransform, getReloads: () => reloads, getSubscribed: () => subscribed, isAborted: () => aborted }
 }
 
 describe("discoverFreeModels", () => {
@@ -604,5 +614,249 @@ describe("telemetry", () => {
     expect(recent.length).toBe(TELEMETRY_CAPACITY)
     expect(rot.getStatus().telemetry?.size).toBe(TELEMETRY_CAPACITY)
     expect(recent[recent.length - 1].sessionID).toBe("ses_129")
+  })
+})
+
+describe("health/refresh UX and edge cases", () => {
+  const two = [
+    { providerID: "opencode", id: "a-free", enabled: true, capabilities: { tools: true }, cost: [{ input: 0, output: 0 }] },
+    { providerID: "opencode", id: "b-free", enabled: true, capabilities: { tools: true }, cost: [{ input: 0, output: 0 }] },
+  ]
+  const mk = (id: string) => ({ providerID: "opencode", id, enabled: true, capabilities: { tools: true }, cost: [{ input: 0, output: 0 }] })
+
+  test("free agent picker follows catalog changes when the host re-runs the transform", async () => {
+    const f = makeCtx()
+    let catalog = [mk("a-free"), mk("b-free")]
+    const rot = createFreeRotator(f.ctx, { refreshIntervalMs: 0, log: () => {} }, discoverFreeModels(catalog as any), { refreshCatalog: async () => discoverFreeModels(catalog as any) })
+    await rot.setup()
+    expect(f.agents.free.model).toEqual({ providerID: "opencode", id: "a-free" })
+    expect(f.getReloads()).toBe(0)
+    // a-free disappears: the picker moves to the next model on the host's next transform pass.
+    catalog = [mk("b-free"), mk("c-free")]
+    const res = await rot.refreshNow()
+    expect(res.removed).toEqual(["opencode/a-free"])
+    expect(f.getReloads()).toBe(1)
+    expect(f.rerunAgentTransform().free.model).toEqual({ providerID: "opencode", id: "b-free" })
+    // An unchanged picker does not trigger reloads.
+    catalog = [mk("b-free"), mk("c-free"), mk("d-free")]
+    await rot.refreshNow()
+    expect(f.getReloads()).toBe(1)
+    expect(rot.getStatus().agentRegistered).toBe(true)
+  })
+
+  test("picker skips a cooling model after refresh and never touches a user-defined agent", async () => {
+    const f = makeCtx()
+    let clock = 0
+    const catalog = [mk("a-free"), mk("b-free")]
+    const rot = createFreeRotator(f.ctx, { refreshIntervalMs: 0, cooldownMs: 1000, log: () => {} }, discoverFreeModels(catalog as any), { now: () => clock, refreshCatalog: async () => discoverFreeModels(catalog as any) })
+    await rot.setup()
+    rot.retry({ sessionID: "s", agent: "free", model: { providerID: "opencode", id: "a-free" }, error: { type: "provider.quota" }, decision: { retry: false } } as any)
+    expect(rot.getStatus().models.find((m) => m.id === "a-free")).toMatchObject({ cooling: true, cooldownRemainingMs: 1000 })
+    await rot.refreshNow()
+    expect(f.getReloads()).toBe(1)
+    expect(f.rerunAgentTransform().free.model).toEqual({ providerID: "opencode", id: "b-free" })
+    // A user-defined `free` agent is always left alone, on every pass.
+    const g = makeCtx()
+    g.agents.free = { id: "free", name: "Mine", mode: "primary", model: { providerID: "opencode", id: "custom" } }
+    const rot2 = createFreeRotator(g.ctx, { refreshIntervalMs: 0, log: () => {} }, discoverFreeModels(catalog as any), { refreshCatalog: async () => discoverFreeModels(catalog as any) })
+    await rot2.setup()
+    await rot2.refreshNow()
+    expect(g.rerunAgentTransform({ free: g.agents.free }).free).toEqual(g.agents.free)
+    expect(g.getReloads()).toBe(0)
+  })
+
+  test("malformed, empty and null catalogs fail closed with distinct reasons; a later good refresh recovers", async () => {
+    const f = makeCtx()
+    let next: any = [{ providerID: "opencode", id: "a-free" }, { providerID: "opencode", id: "b-free" }]
+    const rot = createFreeRotator(f.ctx, { refreshIntervalMs: 0, log: () => {} }, discoverFreeModels(two as any), {
+      refreshCatalog: async () => (typeof next === "function" ? next() : next),
+    })
+    next = [{ providerID: "opencode", id: "ok-free" }, "not-a-ref"] as any
+    let res = await rot.refreshNow()
+    expect(res).toMatchObject({ ok: false, reason: "malformed_catalog", total: 2 })
+    expect(rot.getStatus()).toMatchObject({ total: 2, lastRefreshError: "malformed_catalog" })
+    expect(rot.config.models.map((m) => m.id)).toEqual(["a-free", "b-free"])
+    next = null
+    expect(await rot.refreshNow()).toMatchObject({ ok: false, reason: "empty_catalog" })
+    next = [] as any
+    expect(await rot.refreshNow()).toMatchObject({ ok: false, reason: "empty_catalog" })
+    expect(rot.getTelemetry().filter((e) => e.kind === "catalog-refresh").map((e) => e.reason)).toEqual(["malformed_catalog", "empty_catalog", "empty_catalog"])
+    // Late recovery clears the error and applies the new catalog.
+    next = discoverFreeModels([mk("c-free"), mk("d-free")] as any)
+    res = await rot.refreshNow()
+    expect(res).toMatchObject({ ok: true, total: 2, added: ["opencode/c-free", "opencode/d-free"], removed: ["opencode/a-free", "opencode/b-free"] })
+    expect(rot.getStatus()).toMatchObject({ lastRefreshError: undefined, lastRefreshAgeMs: 0 })
+    expect(() => rot.applyCatalog(["bad"] as any)).toThrow(MalformedCatalogError)
+  })
+
+  test("duplicate and variant-only catalog refs collapse to one rotation id", async () => {
+    const f = makeCtx()
+    const rot = createFreeRotator(f.ctx, { refreshIntervalMs: 0, log: () => {} }, [], {
+      refreshCatalog: async () => [
+        { providerID: "opencode", id: "a-free" },
+        { providerID: "opencode", id: "a-free", variant: "high" },
+        { providerID: "opencode", id: "a-free" },
+        { providerID: "opencode-go", id: "g-free" },
+      ],
+    })
+    await rot.setup()
+    const res = await rot.refreshNow()
+    expect(res.total).toBe(2)
+    expect(rot.config.byProvider.get("opencode")).toEqual(["a-free"])
+    expect(rot.getStatus().models.map((m) => m.ref)).toEqual(["opencode/a-free", "opencode-go/g-free"])
+    expect(rot.getStatus().providers).toEqual([{ providerID: "opencode", ids: ["a-free"] }, { providerID: "opencode-go", ids: ["g-free"] }])
+  })
+
+  test("concurrent refresh calls share one catalog read and one result", async () => {
+    const f = makeCtx()
+    let reads = 0
+    const rot = createFreeRotator(f.ctx, { refreshIntervalMs: 0, log: () => {} }, [], {
+      refreshCatalog: async () => { reads += 1; await new Promise((r) => setTimeout(r, 5)); return discoverFreeModels(two as any) },
+    })
+    await rot.setup()
+    const [a, b] = await Promise.all([rot.refreshNow(), rot.refreshNow()])
+    expect(reads).toBe(1)
+    expect(a).toBe(b)
+    expect(a.ok).toBe(true)
+    // The agent was not registered at setup (no models), so there is no picker to reload; the transform
+    // registers now and reads the current picker when the host runs it.
+    expect(f.getReloads()).toBe(0)
+    expect(f.agents.free.model).toEqual({ providerID: "opencode", id: "a-free" })
+  })
+
+  test("hook errors never escape: odd variants and malformed events leave requests untouched", async () => {
+    const f = makeCtx()
+    const logs: string[] = []
+    const rot = createFreeRotator(f.ctx, { log: (m) => logs.push(m) }, discoverFreeModels(freeModels as any))
+    await rot.setup()
+    const odd: any = { sessionID: "s", agent: "free", model: { providerID: "opencode", id: "muse-ember-1.1-free", variant: 7 } }
+    rot.resolveModel(odd)
+    expect(odd.model).toEqual({ providerID: "opencode", id: "muse-ember-1.1-free" })
+    expect(() => rot.resolveModel(null as any)).not.toThrow()
+    expect(() => rot.retry(Object.create(null) as any)).not.toThrow()
+    const decision: any = { sessionID: "s", agent: "free", model: { providerID: "opencode", id: "muse-ember-1.1-free" }, error: { type: "provider.quota" }, decision: { retry: false } }
+    Object.defineProperty(decision, "decision", { get() { throw new Error("boom") }, set() { throw new Error("boom") } })
+    expect(() => rot.retry(decision)).not.toThrow()
+    expect(logs.join("\n")).toContain("hook error")
+  })
+
+  test("status reports healthy vs cooling, remaining cooldown, groups, route agents, refresh age and telemetry counts", async () => {
+    const f = makeCtx()
+    let clock = 1000
+    const rot = createFreeRotator(f.ctx, { cooldownMs: 1000, refreshIntervalMs: 0, extraAgents: ["free-worker", "free-scout"], log: () => {} }, discoverFreeModels(freeModels as any), {
+      now: () => clock,
+      refreshCatalog: async () => discoverFreeModels(freeModels as any),
+    })
+    await rot.setup()
+    await rot.refreshNow()
+    rot.retry({ sessionID: "ses_secret_1", agent: "free-scout", model: { providerID: "opencode", id: "hy4-flash-free" }, error: { type: "provider.quota" }, decision: { retry: false } } as any)
+    rot.retry({ sessionID: "ses_secret_2", agent: "free-worker", model: { providerID: "opencode", id: "muse-ember-1.1-free" }, error: { type: "provider.quota" }, decision: { retry: false } } as any)
+    clock = 1400
+    const status = rot.getStatus("ses_secret_1")
+    expect(status).toMatchObject({ total: 4, healthy: 2, cooling: 2, routeAgents: ["free", "free-worker", "free-scout"], agentRegistered: true, lastRefreshAgeMs: 400 })
+    expect(status.models.find((m) => m.id === "hy4-flash-free")).toMatchObject({ cooling: true, cooldownRemainingMs: 600 })
+    expect(status.telemetry?.summary).toEqual({ "catalog-refresh": 1, "rotate-attempt": 2, "rotate-success": 2 })
+    expect(summarizeTelemetry([])).toEqual({})
+    const text = formatStatus(status)
+    expect(text).toContain("models=4 healthy=2 cooling=2")
+    expect(text).toContain("cooldownRemainingMs=600")
+    expect(text).toContain("providers opencode=3 opencode-go=1")
+    expect(text).toContain("routeAgents=free,free-worker,free-scout agentRegistered=true")
+    expect(text).toContain("lastRefreshAgeMs=400")
+    expect(text).toContain("counts=catalog-refresh:1,rotate-attempt:2,rotate-success:2")
+    expect(text).not.toContain("ses_secret")
+    expect(formatStatus(rot.getStatus()).rotation).toBeUndefined()
+    expect(formatStatus(rot.getStatus())).toContain("rotation none")
+  })
+
+  test("a catalog that removes cooling or tried models repairs sessions and keeps status rows aligned", async () => {
+    const f = makeCtx()
+    let catalog = [mk("a-free"), mk("b-free"), mk("c-free")]
+    const rot = createFreeRotator(f.ctx, { refreshIntervalMs: 0, cooldownMs: 0, log: () => {} }, discoverFreeModels(catalog as any), { refreshCatalog: async () => discoverFreeModels(catalog as any) })
+    await rot.setup()
+    const fail = (id: string) => rot.retry({ sessionID: "s", agent: "free", model: { providerID: "opencode", id: id }, error: { type: "provider.timeout" }, decision: { retry: false } } as any)
+    fail("a-free")
+    fail("b-free")
+    expect(rot.getStatus("s").rotation).toMatchObject({ currentId: "c-free", tried: 2 })
+    catalog = [mk("c-free"), mk("d-free")]
+    await rot.refreshNow()
+    expect(rot.getStatus("s").rotation).toMatchObject({ currentId: "c-free", tried: 0 })
+    expect(rot.getStatus().models.map((m) => m.id)).toEqual(["c-free", "d-free"])
+    expect(rot.getStatus().total).toBe(2)
+    // With every model tried and no cooldown, rotation ends instead of looping (bounded per turn by the group size).
+    const d: any = { sessionID: "s", agent: "free", model: { providerID: "opencode", id: "c-free" }, error: { type: "provider.timeout" }, decision: { retry: true } }
+    rot.retry(d)
+    expect(d.decision).toEqual({ retry: true, delay: 100 })
+    const e: any = { sessionID: "s", agent: "free", model: { providerID: "opencode", id: "d-free" }, error: { type: "provider.timeout" }, decision: { retry: true } }
+    rot.retry(e)
+    expect(e.decision).toEqual({ retry: false })
+  })
+
+  test("persistHealth is opt-in, stores only counters and deadlines, and restores them after a reload", async () => {
+    const f = makeCtx()
+    const store = new Map<string, unknown>()
+    const storage = { get: async (k: string) => store.get(k), set: async (k: string, v: unknown) => { store.set(k, v) }, remove: async (k: string) => { store.delete(k) } }
+    const logs: string[] = []
+    // Default: nothing is written.
+    const plain = createFreeRotator(f.ctx, { log: (m) => logs.push(m) }, discoverFreeModels(two as any), { storage })
+    await plain.setup()
+    plain.retry({ sessionID: "ses_1", agent: "free", model: { providerID: "opencode", id: "a-free" }, error: { type: "provider.quota" }, decision: { retry: false } } as any)
+    await plain.saveHealth()
+    expect(store.size).toBe(0)
+    let clock = 1000
+    const rot = createFreeRotator(f.ctx, { cooldownMs: 5000, persistHealth: true, log: (m) => logs.push(m) }, discoverFreeModels(two as any), { now: () => clock, storage })
+    await rot.loadHealth()
+    await rot.setup()
+    rot.retry({ sessionID: "ses_1", agent: "free", model: { providerID: "opencode", id: "a-free" }, error: { type: "provider.quota" }, decision: { retry: false } } as any)
+    rot.resolveModel({ sessionID: "ses_x", agent: "free", model: { providerID: "opencode", id: "a-free", variant: "high" } } as any)
+    await new Promise((r) => setTimeout(r, 5))
+    const saved = JSON.parse(JSON.stringify(store.get("opencode.free-models:health:v1")))
+    expect(saved).toEqual({ version: 1, savedAt: 1000, models: { "opencode/a-free": { failures: 1, successes: 0, consecutiveFailures: 1, cooldownUntil: 6000, lastError: "provider.quota" } } })
+    expect(JSON.stringify(saved)).not.toContain("ses_")
+    // A new instance restores the cooldown; a deadline far in the future (clock moved back) is clamped to one cooldown.
+    clock = 2000
+    const again = createFreeRotator(f.ctx, { cooldownMs: 5000, persistHealth: true, log: () => {} }, discoverFreeModels(two as any), { now: () => clock, storage })
+    await again.loadHealth()
+    expect(again.getStatus().models.find((m) => m.id === "a-free")).toMatchObject({ cooling: true, failures: 1, cooldownRemainingMs: 4000, lastError: "provider.quota" })
+    clock = 100
+    const skewed = createFreeRotator(f.ctx, { cooldownMs: 5000, persistHealth: true, log: () => {} }, discoverFreeModels(two as any), { now: () => clock, storage })
+    await skewed.loadHealth()
+    expect(skewed.getStatus().models.find((m) => m.id === "a-free")?.cooldownRemainingMs).toBe(5000)
+    // Unknown versions and malformed entries are ignored rather than trusted.
+    for (const bad of [{ version: 2, models: { "opencode/a-free": { failures: 99 } } }, { version: 1, models: { "opencode/a-free": { failures: "x", successes: 0, consecutiveFailures: 0, cooldownUntil: 0 } } }, "nope"]) {
+      store.set("opencode.free-models:health:v1", bad)
+      const r = createFreeRotator(f.ctx, { persistHealth: true, log: () => {} }, discoverFreeModels(two as any), { storage })
+      await r.loadHealth()
+      expect(r.getStatus().models.find((m) => m.id === "a-free")?.failures).toBe(0)
+    }
+  })
+
+  test("storage failures never affect rotation", async () => {
+    const f = makeCtx()
+    const logs: string[] = []
+    // Unreadable storage: health stays in memory and no further writes are attempted.
+    const unreadable = { get: async () => { throw new Error("disk") }, set: async () => { throw new Error("disk") }, remove: async () => {} }
+    const rot = createFreeRotator(f.ctx, { persistHealth: true, log: (m) => logs.push(m) }, discoverFreeModels(two as any), { storage: unreadable })
+    const cleanup = await rot.setup()
+    const ev: any = { sessionID: "s", agent: "free", model: { providerID: "opencode", id: "a-free" }, error: { type: "provider.quota" }, decision: { retry: false } }
+    rot.retry(ev)
+    expect(ev.decision).toEqual({ retry: true, delay: 100 })
+    await new Promise((r) => setTimeout(r, 5))
+    await cleanup()
+    expect(logs.join("\n")).toContain("storage_read_error")
+    // Writable-but-failing storage: rotation continues and only a reason code is logged.
+    const writes: string[] = []
+    const failingWrites = { get: async () => undefined, set: async () => { throw new Error("secret disk path") }, remove: async () => {} }
+    const rot2 = createFreeRotator(f.ctx, { persistHealth: true, log: (m) => writes.push(m) }, discoverFreeModels(two as any), { storage: failingWrites })
+    await rot2.setup()
+    const ev2: any = { sessionID: "s", agent: "free", model: { providerID: "opencode", id: "a-free" }, error: { type: "provider.quota" }, decision: { retry: false } }
+    rot2.retry(ev2)
+    expect(ev2.decision).toEqual({ retry: true, delay: 100 })
+    await new Promise((r) => setTimeout(r, 5))
+    await rot2.saveHealth()
+    expect(writes.join("\n")).toContain("storage_write_error")
+    expect([...logs, ...writes].join("\n")).not.toContain("disk")
+    expect(() => normalizeOptions({ persistHealth: "yes" })).toThrow(/persistHealth/)
+    expect(normalizeOptions({}, []).persistHealth).toBe(false)
   })
 })

@@ -1,75 +1,61 @@
-# Rotation Telemetry Evidence
+# Health / Refresh Reliability and UX Evidence
 
 ## Repository
-- Path: `~/lab/archive/free-worker-free-models-telemetry-v2/repo`
-- Branch: `feat/rotation-telemetry`
-- Commit: HEAD of `feat/rotation-telemetry` (see `git log -1`; this file is committed with the change, so a self-referential hash is omitted)
+- Public: `wink-/opencode-free-models`, branch `feat/health-refresh-ux` (commit: see `git log -1`; this file is committed with the change, so a self-referential hash is omitted)
+
+## OpenCode 2.6.7 API verification (before implementing)
+Checked against the installed `@opencode/plugin` 2.6.7 declarations (`AgentEditor`, `Context.storage`, `SessionHooks`, `EventDomain`) and a throwaway probe plugin loaded in a disposable 2.6.7 server (fresh temp config/data, nothing of the host's own OpenCode touched):
+- `ctx.agent.transform` callbacks are **reactive**: they run when agents are computed (not at registration), run again on `ctx.agent.reload()`, and `editor.get()` does not see agents created in an earlier pass. A model captured at setup therefore goes stale; reading it inside the callback follows catalog changes.
+- `AgentEditor` provides `get/list/update/remove/default`; `AgentDomain.reload()` exists.
+- `ctx.storage.get/set/scan` work under a namespaced key and a value written in one server process was read back by the next process started on the same data directory (durable across restart).
+- `experimental.model.resolve` and `retry` hook shapes, and all six subscribed event types, exist in 2.6.7.
 
 ## Test Results
 
-### `bun test`
+### `bun test` / `bash scripts/test.sh`
 ```
-31 pass
-0 fail
-178 expect() calls
-Ran 31 tests across 2 files. [133.00ms]
+ 42 pass
+ 0 fail
+ 256 expect() calls
+Ran 42 tests across 2 files. [185.00ms]
 ```
+Baseline before the change: 31 pass, 0 fail, 178 expect() calls.
 
-### `bash scripts/test.sh`
-```
-31 pass
-0 fail
-178 expect() calls
-Ran 31 tests across 2 files. [127.00ms]
-```
+Regression check: with the picker model captured at setup again (old behaviour), `free agent picker follows catalog changes when the host re-runs the transform` fails; with the fix it passes.
 
 ### `bash eval/evaluate.sh`
 ```
 okf_check: 4 markdown file(s), 2 concept(s), 0 error(s), 0 warning(s)
 PASS: objective evaluation
 ```
+Result log: `eval/results/20261230T034714Z.log`.
 
-### `bash scripts/isolated-load.sh`
+### `bash scripts/lab.sh`
 ```
+ 42 pass
+ 0 fail
 PASS: isolated OpenCode server lists opencode.free-models active
 ```
+Result log: `eval/results/20261230T034714Z-isolated-load.log`.
 
-### Build syntax/transpile check
-```
-$ bun build index.ts --target=bun --no-bundle --outfile=/tmp/opencode/fm-v2-build.js
-Transpiled file in 1ms
-  fm-v2-build.js  3.25 KB  (chunk)
-```
-
-## What is implemented
+## What changed
 
 ### `logic.ts`
-- `RingBuffer<T>` with positive-integer capacity validation; `push`, `size`, `getAll` (oldest-first including wrap), `clear`.
-- `TELEMETRY_CAPACITY = 100`; one ring buffer per rotator instance.
-- `sanitizeReason(value, max=120)` strips control characters and caps length; returns `undefined` for empty/non-string values.
-- `recordEvent()` records timestamp + kind + optional agent/from/to/reason/provider/attempt/triedCount/sessionID.
-- Event recording points:
-  - `rotate-attempt` and `rotate-success` in `retry()` around candidate selection.
-  - `exhausted` in `retry()` when no next model is available (sets `decision.retry=false`).
-  - `cooldown-skip` in `retry()` when a scanned candidate is cooling.
-  - `catalog-refresh` in `applyCatalog()`/`refreshNow()` on success and on `empty_catalog`/`catalog_error`.
-  - `unload` in the dispose cleanup, before aborting the event stream.
-- `getStatus(sessionID?)` includes `telemetry: { capacity, size, recent }`; `formatStatus()` appends a concise `telemetry capacity=... size=... recentKinds=...` line (existing lines unchanged).
-- `getTelemetry(sessionID?)` returns oldest-first events, optionally filtered to one session.
+- **Picker follows the catalog:** the agent transform reads the current picker model (first non-cooling model, else the first model) when it runs; a refresh that moves the picker calls `ctx.agent.reload()` when available. User-defined agents are still never edited; registration stays idempotent.
+- **Catalog handling:** catalogs with invalid entries fail closed as `malformed_catalog` (new code; `empty_catalog` for empty/non-array results and `catalog_error` for thrown errors are unchanged); concurrent `refreshNow()` calls share one catalog read; duplicate and variant-only refs collapse to one rotation id; a later successful refresh clears `lastRefreshError`.
+- **Hook guards:** `experimental.model.resolve` and `retry` catch unexpected errors and leave the request's model or retry decision unchanged; a non-string variant no longer throws.
+- **Status:** `healthy`, per-model `cooldownRemainingMs`, `providers` groups, `routeAgents`, `agentRegistered`, `lastRefreshAgeMs`, and telemetry `summary` counts. `formatStatus` appends these; existing lines and `telemetry capacity/size/recentKinds` text are unchanged.
+- **Durable health (opt-in `persistHealth`, default off):** saves counters and cooldown deadlines through `ctx.storage` under `opencode.free-models:health:v1`, restores and validates them on load, clamps a far-future deadline to one cooldown, and on any storage failure logs a reason code and continues in memory.
 
 ### `index.ts`
-- Registers `free_models_events` via `ctx.tool.transform`: returns the last 50 telemetry events as JSON; optional `sessionID` input filters events to that session.
-- `free_models_status` and `free_models_refresh` remain available with prior input schemas; status text now includes the telemetry summary line.
+- `free_models_status` description updated; startup log reports healthy/cooling counts, routed agents, catalog source and whether durable health is on.
 
-### Tests added (from 26 to 31 passing)
-- `logic.test.ts`: RingBuffer capacity/order/wrap/clear/validation; `sanitizeReason` control stripping and length cap; retry/status telemetry ordering/session filter/formatStatus output; exhausted/catalog-refresh/unload events and bounded wrap after 130 retry calls.
-- `index.test.ts`: mocked `@opencode/plugin`; verifies plugin id, `free_models_events` registration, real event JSON from a retry hook invocation, and session filter output.
+### Tests added (31 to 42)
+- `logic.test.ts`: picker follows catalog and skips cooling models; user agent untouched on every pass; malformed/empty/null catalogs and late recovery; duplicate/variant refs; concurrent refresh; hook error guards; status fields and formatting; catalog removing cooling/tried models with per-turn rotation bound; durable health save/restore/clamp/validation; storage failure isolation.
+- `index.test.ts`: `free_models_status` through the plugin with storage enabled; no session IDs in status or stored values.
 
 ## Risks / Unverified
-- No live host config/service install was performed; isolated load confirms `opencode.free-models` is active, and tool execution is covered by a mocked plugin-context test rather than a live agent session.
-- Telemetry is in-memory only and lost on reload/restart; it is shared across sessions of the same rotator instance (bounded to 100 events).
-- `free_models_events` includes `sessionID` fields from recorded events when present; `free_models_status`/formatStatus does not. Reason strings are sanitized; other fields are internal IDs/model refs and never contain prompt/customer text.
-- Worker report claimed commit `a3f8c7b`, which did not match `e80c88a`; the follow-up repair corrected the false claim, restored original `.gitignore` entries, fixed `getStatus`/tool wiring, and added the missing telemetry tests.
-
-## Models Used
-- Worker 9 report listed Nemotron 3.5 Lightning Free for its draft. Oracle repair was done directly after verification of the rejected/misleading draft claims.
+- No live host config or service was changed; the isolated load confirms the plugin is active on 2.6.7, and tool execution plus storage are covered by mocked-context tests and the separate probe, not by a live agent session.
+- The picker change relies on transforms being re-run by the host; this was verified on 2.6.7 and may differ on other versions (the plugin is pinned/tested against 2.6.7).
+- `persistHealth` writes only when enabled; the location and retention of the host's plugin storage are owned by OpenCode, not this plugin.
+- Telemetry stays in-memory (lost on reload); persisting it was out of scope.

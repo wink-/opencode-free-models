@@ -26,7 +26,7 @@ export default Plugin.define({
       const tools = await ctx.tool.transform((editor) => {
         editor.add({
           name: "free_models_status",
-          description: "Show free-model rotation health: available free models, cooldowns, failures, successes and this session's rotation state.",
+          description: "Show free-model rotation health: healthy vs cooling free models with remaining cooldown, provider groups, routed agents, catalog refresh age/error, this session's rotation and telemetry counts. No session IDs.",
           options: { codemode: true },
           input: {
             type: "object",
@@ -68,7 +68,9 @@ export default Plugin.define({
         await tools.dispose?.()
       })
     }
-    console.error(`[free-models] active agent=${(ctx.options as any)?.agent ?? "free"} models=${options.models === undefined ? discovered.length : "configured"}`)
+    const opts = (ctx.options ?? {}) as { agent?: string; models?: unknown; persistHealth?: boolean }
+    const status = rotator.getStatus()
+    console.error(`[free-models] active agent=${opts.agent ?? "free"} models=${status.total} healthy=${status.healthy} cooling=${status.cooling} routeAgents=${status.routeAgents.join(",")} catalog=${options.models === undefined ? "discovered" : "configured"} durableHealth=${opts.persistHealth === true ? "on" : "off"}`)
     return async () => {
       for (const cleanup of cleanups) {
         try { await cleanup() } catch {}

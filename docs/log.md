@@ -1,5 +1,8 @@
 # Documentation Update Log
 
+## 2026-12-30
+* **Update**: Health/refresh UX: `free` agent picker model follows catalog changes, malformed-catalog fail-closed (`malformed_catalog`), concurrent refresh coalescing, hook error guards, richer `free_models_status` (healthy vs cooling, remaining cooldown, provider groups, refresh age, telemetry counts), opt-in `persistHealth` via plugin storage; 42 tests.
+
 ## 2026-12-27
 * **Update**: Added rotation telemetry (bounded 100-event ring buffer, event recording, sanitized reasons), `free_models_events` tool, `free_models_status` telemetry summary, and 5 new unit tests including tool wiring (31 tests); repaired wiring/evidence from worker report.
 

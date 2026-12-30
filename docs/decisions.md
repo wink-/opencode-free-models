@@ -21,6 +21,10 @@ OpenCode stores one selected model per session and has no built-in fallback list
 - Reset tried state on success/interrupt/input; reset session state on model selection/archive; preserve the selected variant while the model id is unchanged.
 - Add Free Scout: periodic/on-demand catalog refresh in the same plugin (one source of rotation state), per-model cooldown/health, healthy-first selection with fallback to all untried models, fail-closed handling of empty catalogs, and status/refresh tools.
 
+- Keep the public contract stable: new status fields are appended, existing option meanings and reason codes for empty catalogs (`empty_catalog`) and thrown catalog errors (`catalog_error`) are unchanged; invalid catalog entries gain their own code (`malformed_catalog`).
+- Make durable health opt-in (`persistHealth`) through the host's plugin storage API rather than plugin file writes, so the default "nothing is written" guarantee from earlier releases still holds.
+- Read the agent picker model inside the agent transform instead of capturing it at setup: on OpenCode 2.6.7 transforms are re-run whenever agents are computed and their editor is not cumulative, so a captured value goes stale after a catalog change.
+
 ## Consequences
 
 - Rotation happens within the same step/turn up to OpenCode's retry limit, with no prompt replay or tool duplication.
