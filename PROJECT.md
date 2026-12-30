@@ -8,7 +8,7 @@ x-lab-stage: evaluated
 x-lab-target: "opencode-plugin"
 x-lab-victory: "An OpenCode V2 server plugin that registers a free agent and, on provider failures, retries the same step across the available free models in order until one succeeds or all are tried, with unit tests and isolated-server load verification"
 x-lab-created: "2026-12-26T04:13:17Z"
-x-lab-updated: "2026-12-30T04:05:00Z"
+x-lab-updated: "2026-12-30T05:03:39Z"
 ---
 
 # opencode-free-models
